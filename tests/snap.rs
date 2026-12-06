@@ -1,0 +1,202 @@
+//! `monk snap` on scratch repos in the temp folder. Names and paths are invented.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const BIN: &str = env!("CARGO_BIN_EXE_monk");
+
+/// A scratch repo. Drop removes it.
+struct Repo(PathBuf);
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn env(c: &mut Command, root: &Path) {
+    let cfg = root.join("gitconfig");
+    let _ = fs::write(&cfg, "");
+    c.env("GIT_CONFIG_GLOBAL", cfg).env("GIT_CONFIG_NOSYSTEM", "1");
+    for (k, v) in [("NAME", "Test Person"), ("EMAIL", "test@example.invalid")] {
+        c.env(format!("GIT_AUTHOR_{k}"), v).env(format!("GIT_COMMITTER_{k}"), v);
+    }
+}
+
+impl Repo {
+    fn new() -> Repo {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let name = format!("monk-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(root.join("w")).unwrap();
+        let r = Repo(root);
+        r.git(&["init", "-q", "-b", "main"]);
+        r.write(".gitignore", "*.log\n");
+        r.write("a.txt", "one\n");
+        r.git(&["add", "-A"]);
+        r.git(&["commit", "-q", "-m", "first"]);
+        r
+    }
+    fn dir(&self) -> PathBuf {
+        self.0.join("w")
+    }
+    fn write(&self, f: &str, s: &str) {
+        fs::write(self.dir().join(f), s).unwrap();
+    }
+    fn run(&self, prog: &str, args: &[&str]) -> Output {
+        let mut c = Command::new(prog);
+        c.args(args).current_dir(self.dir());
+        env(&mut c, &self.0);
+        c.output().unwrap()
+    }
+    fn git(&self, args: &[&str]) -> String {
+        let o = self.run("git", args);
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    }
+    fn snap(&self, args: &[&str]) -> String {
+        let o = self.run(BIN, &[&["snap", "--allow-no-scan"][..], args].concat());
+        assert!(o.status.success(), "snap: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    }
+}
+
+fn field(json: &str, key: &str) -> String {
+    let start = json.find(&format!("\"{key}\":\"")).unwrap() + key.len() + 4;
+    json[start..start + json[start..].find('"').unwrap()].to_string()
+}
+
+#[test]
+fn snap_leaves_head_index_and_status_identical() {
+    let r = Repo::new();
+    r.write("a.txt", "two\n");
+    r.write("b.txt", "staged\n");
+    r.git(&["add", "b.txt"]);
+    r.write("new.txt", "untracked\n");
+    r.write("debug.log", "ignored\n");
+    let status = r.git(&["status", "--porcelain"]);
+    let head = r.git(&["rev-parse", "HEAD"]);
+    let index = fs::read(r.dir().join(".git/index")).unwrap();
+
+    let out = r.snap(&["--task", "demo"]);
+
+    assert_eq!(fs::read(r.dir().join(".git/index")).unwrap(), index, "index bytes");
+    assert_eq!(r.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(r.git(&["status", "--porcelain"]), status);
+    assert_eq!(field(&out, "ref"), "refs/monk/demo/1");
+    let sha = field(&out, "sha");
+    assert_eq!(r.git(&["rev-parse", &format!("{sha}^")]), head, "parent is HEAD");
+    let files = r.git(&["ls-tree", "-r", "--name-only", &sha]);
+    assert_eq!(files, ".gitignore\na.txt\nb.txt\nnew.txt\n", "no ignored file");
+    assert_eq!(r.git(&["show", &format!("{sha}:a.txt")]), "two\n");
+    let msg = r.git(&["log", "-1", "--format=%B", &sha]);
+    assert!(msg.contains("Monk-Task: demo\nMonk-Event: manual\nMonk-Git-State: clean\n"), "{msg}");
+}
+
+#[test]
+fn task_ids_a_and_a_slash_1_do_not_collide() {
+    let r = Repo::new();
+    assert_eq!(field(&r.snap(&["--task", "a/1"]), "ref"), "refs/monk/a%2F1/1");
+    assert_eq!(field(&r.snap(&["--task", "a"]), "ref"), "refs/monk/a/1");
+    assert_eq!(field(&r.snap(&["--task", "a"]), "ref"), "refs/monk/a/2");
+    // The default task is the branch name.
+    assert_eq!(field(&r.snap(&[]), "ref"), "refs/monk/main/1");
+}
+
+#[test]
+fn two_concurrent_snaps_on_one_task_get_different_n() {
+    let r = Repo::new();
+    r.write("a.txt", "edit\n");
+    let spawn = || {
+        let mut c = Command::new(BIN);
+        c.args(["snap", "--allow-no-scan", "--task", "t"]).current_dir(r.dir()).stdout(std::process::Stdio::null());
+        env(&mut c, &r.0);
+        c.spawn().unwrap()
+    };
+    let (x, y) = (spawn(), spawn());
+    assert!(x.wait_with_output().unwrap().status.success());
+    assert!(y.wait_with_output().unwrap().status.success());
+    assert_eq!(r.git(&["for-each-ref", "--format=%(refname)", "refs/monk/t/"]), "refs/monk/t/1\nrefs/monk/t/2\n");
+}
+
+#[test]
+fn snap_mid_merge_records_the_git_state() {
+    let r = Repo::new();
+    r.git(&["checkout", "-q", "-b", "side"]);
+    r.write("a.txt", "side\n");
+    r.git(&["commit", "-q", "-am", "side"]);
+    r.git(&["checkout", "-q", "main"]);
+    r.write("a.txt", "main\n");
+    r.git(&["commit", "-q", "-am", "main"]);
+    assert!(!r.run("git", &["merge", "-q", "side"]).status.success(), "the merge must conflict");
+    let out = r.snap(&["--task", "m", "--session", "s1", "--next", "fix a.txt"]);
+    assert_eq!(field(&out, "git_state"), "merge");
+    let msg = r.git(&["log", "-1", "--format=%B", &field(&out, "sha")]);
+    assert!(msg.contains("Monk-Session: s1\nMonk-Next: fix a.txt\nMonk-Git-State: merge\n"), "{msg}");
+}
+
+#[test]
+fn files_over_the_cap_are_skipped_and_named() {
+    let r = Repo::new();
+    fs::write(r.dir().join("big.bin"), vec![7u8; 21 * 1024 * 1024]).unwrap();
+    r.write("small.txt", "kept\n");
+    let out = r.snap(&["--task", "cap"]);
+    assert!(out.contains("{\"path\":\"big.bin\",\"reason\":\"size\"}"), "{out}");
+    let files = r.git(&["ls-tree", "-r", "--name-only", &field(&out, "sha")]);
+    assert!(files.contains("small.txt") && !files.contains("big.bin"), "{files}");
+}
+
+#[test]
+fn a_file_with_a_fake_key_is_skipped_and_named() {
+    if Command::new("gitleaks").arg("version").output().is_err() {
+        eprintln!("gitleaks is not installed: test skipped");
+        return;
+    }
+    let r = Repo::new();
+    // An invented key in the AWS shape, built at run time so no scanner flags this source file.
+    let key = format!("{}{}", "AKIA", "QYLPMN5HHHFPZAM2");
+    r.write("conf.txt", &format!("aws_access_key_id = {key}\n"));
+    r.write("ok.txt", "nothing here\n");
+    let o = r.run(BIN, &["snap", "--task", "k"]);
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(out.contains("{\"path\":\"conf.txt\",\"reason\":\"secret\"}"), "{out}");
+    let sha = field(&out, "sha");
+    let files = r.git(&["ls-tree", "-r", "--name-only", &sha]);
+    assert!(!files.contains("conf.txt") && files.contains("ok.txt"), "{files}");
+    assert!(r.git(&["log", "-1", "--format=%B", &sha]).contains("Monk-Skipped: conf.txt (secret)"));
+}
+
+#[cfg(unix)] // PATH without gitleaks: /usr/bin and /bin hold git on the Linux and macOS runners.
+#[test]
+fn without_gitleaks_snap_fails_closed() {
+    if Path::new("/usr/bin/gitleaks").exists() || !Path::new("/usr/bin/git").exists() {
+        return;
+    }
+    let r = Repo::new();
+    r.write("a.txt", "edit\n");
+    let mut c = Command::new(BIN);
+    c.args(["snap", "--task", "x"]).current_dir(r.dir()).env("PATH", "/usr/bin:/bin");
+    env(&mut c, &r.0);
+    let o = c.output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--allow-no-scan"));
+    assert_eq!(r.git(&["for-each-ref", "refs/monk"]), "", "no ref");
+}
+
+#[test]
+fn default_push_sends_no_monk_ref() {
+    let r = Repo::new();
+    let remote = r.0.join("remote.git");
+    let o = r.run("git", &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    assert!(o.status.success());
+    r.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    r.git(&["push", "-q", "-u", "origin", "main"]);
+    r.write("a.txt", "edit\n");
+    r.snap(&["--task", "p"]);
+    r.git(&["commit", "-q", "-am", "second"]);
+    r.git(&["push", "-q"]);
+    let refs = r.git(&["ls-remote", "origin"]);
+    assert!(refs.contains("refs/heads/main") && !refs.contains("refs/monk"), "{refs}");
+}
