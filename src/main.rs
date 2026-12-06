@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod git;
+mod hook;
 mod log;
 mod restore;
 mod snap;
@@ -68,6 +69,11 @@ enum Command {
         #[arg(last = true)]
         paths: Vec<String>,
     },
+    /// Pre-tool hook for Hermes `pre_tool_call` and Claude Code `PreToolUse`. Reads one JSON object on stdin.
+    ///
+    /// Snaps before a file write or a risky shell command. Always exits 0 and prints nothing on stdout.
+    /// Errors go to `<git-common-dir>/monk/hook.log`. monk does not install the hook: see docs/hooks.md.
+    Hook,
     /// Write the resume brief for the next session (not built yet).
     Brief,
     /// Print the snapshots as JSON lines, ordered by task and <n>.
@@ -133,6 +139,7 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Command::Hook => return hook::run(),
         Command::Brief => "brief",
     };
     eprintln!("monk {name}: not built yet");

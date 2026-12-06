@@ -10,7 +10,7 @@ Rules:
 - Git and the ledger are the truth.
 - Nothing sensitive in the repo. No keys, tokens, emails or personal paths.
 
-Status: `snap`, `restore` and `log` work. `brief` is not built yet. It exits with code 3.
+Status: `snap`, `restore`, `log` and `hook` work. `brief` is not built yet. It exits with code 3.
 
 ## snap
 
@@ -80,13 +80,38 @@ What it does not do:
 
 No subcommand uses the network. A remote that cannot be reached does not stop `snap`, `restore` or `log`.
 
+## hook
+
+`monk hook` is a pre-tool hook. It reads one JSON object on stdin, from Hermes `pre_tool_call` or Claude Code `PreToolUse`. It snaps before a file write or a risky shell command. monk saves the old bytes before the tool runs.
+
+What it does:
+
+- It snaps on the write tools `write_file`, `patch` (Hermes) and `Write`, `Edit`, `MultiEdit`, `NotebookEdit` (Claude Code).
+- It snaps on the shell tools `terminal` (Hermes) and `Bash` (Claude Code) when the command is risky. A risky command has one of these:
+  - an output redirect, except `2>&1` and `>/dev/null`.
+  - `rm`, `mv`, `cp`, `tee`, `dd`, `truncate`, `shred`, `unlink`, `rsync`, `install`, `ln` or `sed -i`.
+  - `perl -i` (any flag with `i`), `find ... -delete`, an inline script (`python -c`, `python3 -c`, `node -e`, `ruby -e`), or `git commit --amend`.
+  - a git command that can drop work: `checkout`, `restore`, `reset`, `clean`, `switch`, `rebase`, `merge`, `pull`, `stash`, `revert`, `cherry-pick`, `apply` or `am`.
+
+  The match is plain text. No model call.
+- It finds the repo from the target, not from `cwd`. For a write tool, the folder of the path. For a shell tool, `workdir`, else a leading `cd <dir> &&`, else `cwd`. A folder outside any git work tree is a no-op.
+- It runs `monk snap --event pre-write` with the payload `session_id` in the repo. The default task is the branch name.
+- It never blocks the tool. It always exits 0 and prints nothing on stdout. Exit code 2 is the only code that blocks a tool in these hosts, so monk never uses it here.
+- It stops the snap after 2 seconds and logs the stop.
+- An error becomes one line in `<git-common-dir>/monk/hook.log`: a time, the tool name, the event name and the error kind (`bad-json`, `snap-failed`, `timeout`, `spawn`, `wait`, `read`, `panic`). It never logs the command text or file content, because they can hold secrets. With no repo, the line goes to stderr.
+
+What it does not do:
+
+- monk does not install the hook. You add it to the host config. See [docs/hooks.md](docs/hooks.md).
+- It needs gitleaks, like `snap`. Without gitleaks the snap fails and the hook logs `snap-failed`. The hook never adds `--allow-no-scan`.
+
 ## Exit codes
 
 monk writes results to stdout. It writes each error message to stderr.
 
 | Code | Meaning |
 |------|---------|
-| 0 | Success. The command printed its result. `--help` and `--version` also exit 0. |
+| 0 | Success. The command printed its result. `--help` and `--version` also exit 0. `hook` always exits 0. |
 | 1 | The command failed. The reason is on stderr. A failed `snap` saved nothing and made no ref. |
 | 2 | Usage error from the argument parser, for example an unknown flag. |
 | 3 | The subcommand is not built yet (`brief`). |
