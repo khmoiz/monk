@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::git::{git, js, line, rev, run, run_in, sha256_file, split0, EMPTY_TREE};
-use crate::snap::{changed_paths, git_path, tree_of};
+use crate::snap::{changed_paths, git_path};
 
 pub enum Fail {
     /// monk did nothing: a lock file or a dirty tree.
@@ -182,27 +182,7 @@ fn apply_paths(dir: &Path, patch: &[u8]) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-/// Reads the staged-state tree and refuses it before any write, when a path is unsafe: a `..` or `.git`
-/// part, an absolute path, or an empty part. A missing tree is refused too. Writes nothing.
-fn check_index_tree(top: &Path, tree: &str) -> Result<(), String> {
-    let mut c = git(top);
-    c.args(["ls-tree", "-r", "-z", tree]);
-    let out = run(c).map_err(|e| format!("the staged state tree {tree} cannot be read: {e}"))?;
-    for ent in split0(&out) {
-        let path = ent.split_once('\t').map_or(ent.as_str(), |(_, p)| p);
-        let abs = path.starts_with('/') || path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':');
-        let unsafe_part =
-            path.split(['/', '\\']).any(|p| p.is_empty() || p == "." || p == ".." || p.eq_ignore_ascii_case(".git"));
-        if abs || unsafe_part {
-            return Err(format!(
-                "refusing the staged state: {path:?} is not a safe path inside the tree. Nothing was written"
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String], index: bool) -> Result<Done, Fail> {
+pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Result<Done, Fail> {
     // Never delete the lock: a git process may still own it.
     let lock = git_path(top, "index.lock")?;
     if lock.exists() {
@@ -224,20 +204,6 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String], index
     let sha = rev(top, &full).ok_or_else(|| format!("no snapshot named {r:?}"))?;
     let base = rev(top, &format!("{sha}^1")).unwrap_or_else(|| EMPTY_TREE.into());
     let sums = raw_sums(top, &sha)?;
-    // Checked before any write: --index is for the whole snapshot. Its staged state is the second parent.
-    let staged = if index {
-        if !paths.is_empty() {
-            return Err(Fail::Refused("--index restores the whole snapshot. Do not give paths with it".into()));
-        }
-        let Some(c) = rev(top, &format!("{sha}^2")) else {
-            return Err(Fail::Refused("this snapshot has no saved staged state (no second parent)".into()));
-        };
-        let t = tree_of(top, &c).ok_or_else(|| format!("the staged state of {sha} cannot be read"))?;
-        check_index_tree(top, &t)?;
-        Some(t)
-    } else {
-        None
-    };
     let dir = match into {
         Some(d) => {
             let mut c = git(top);
@@ -352,12 +318,6 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String], index
             return Err(Fail::Mismatch(Mismatch { sha, dir, written: files, bad }));
         }
         verified = unchecked.is_empty();
-    }
-    // The staged state, last: only after the files are written and checked. It touches no working file.
-    if let Some(t) = &staged {
-        let mut c = git(&dir);
-        c.args(["read-tree", t]);
-        line(c)?;
     }
     // The same count rule as snap: changed paths, a rename once.
     let counted = changed_paths(top, &base, &sha, paths)?;

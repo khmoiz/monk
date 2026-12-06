@@ -1,6 +1,5 @@
 //! `monk restore` and `monk log` on scratch repos in the temp folder.
 use std::fs;
-use std::path::PathBuf;
 
 mod common;
 use common::{err, field, Repo, BIN};
@@ -406,146 +405,6 @@ fn snap_and_restore_count_a_rename_once() {
     assert!(text.contains("\"files\":[\"renamed.txt\"]"), "one path for the rename: {text}");
 }
 
-#[test]
-fn restore_index_puts_back_a_staged_rename() {
-    let r = Repo::new();
-    r.git(&["mv", "a.txt", "renamed.txt"]);
-    let rf = field(&r.snap(&["--task", "ix"]), "ref");
-    r.git(&["reset", "-q", "--hard"]);
-    assert_eq!(r.git(&["status", "--porcelain"]), "", "clean before the restore");
-    let o = r.monk(&["restore", &rf, "--index"]);
-    assert!(o.status.success(), "{}", err(&o));
-    assert_eq!(r.git(&["status", "--porcelain"]), "R  a.txt -> renamed.txt\n", "the staged rename is back");
-}
-
-/// Feeds raw bytes to a git command in the repo and returns its trimmed stdout.
-fn put(r: &Repo, args: &[&str], input: &[u8]) -> String {
-    use std::io::Write;
-    use std::process::Stdio;
-    let mut child =
-        r.cmd("git", args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let o = child.wait_with_output().unwrap();
-    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
-    String::from_utf8(o.stdout).unwrap().trim().to_string()
-}
-
-/// A tree object with the given names (mode 100644) written as raw bytes, so a bad name is kept.
-fn raw_tree(r: &Repo, entries: &[(&str, &str)]) -> String {
-    let mut bytes = Vec::new();
-    for (name, content) in entries {
-        let blob = put(r, &["hash-object", "-w", "--stdin"], content.as_bytes());
-        bytes.extend(format!("100644 {name}\0").bytes());
-        bytes.extend((0..40).step_by(2).map(|i| u8::from_str_radix(&blob[i..i + 2], 16).unwrap()));
-    }
-    put(r, &["hash-object", "-t", "tree", "-w", "--literally", "--stdin"], &bytes)
-}
-
-/// A commit object written as text, so a tree that does not exist can be named.
-fn raw_commit(r: &Repo, tree: &str, parents: &[&str], msg: &str) -> String {
-    let mut s = format!("tree {tree}\n");
-    for p in parents {
-        s += &format!("parent {p}\n");
-    }
-    s += "author monk <monk@localhost> 0 +0000\ncommitter monk <monk@localhost> 0 +0000\n\n";
-    s += msg;
-    put(r, &["hash-object", "-t", "commit", "-w", "--literally", "--stdin"], s.as_bytes())
-}
-
-/// A snapshot ref whose second parent (the staged state) has the given index tree.
-fn crafted_snapshot(r: &Repo, index_tree: &str) -> String {
-    let head = r.git(&["rev-parse", "HEAD"]).trim().to_string();
-    let idx = raw_commit(r, index_tree, &[&head], "monk index\n");
-    let tree = r.git(&["rev-parse", "HEAD^{tree}"]).trim().to_string();
-    let c = raw_commit(r, &tree, &[&head, &idx], "monk snap craft\n");
-    r.git(&["update-ref", "refs/monk/craft/1", &c]);
-    "refs/monk/craft/1".into()
-}
-
-/// A snapshot whose staged state is the given tree entries. Each bad staged tree is refused with exit 1
-/// before any write: no file is written and the index bytes stay.
-fn refused_before_any_write(entries: Option<&[(&str, &str)]>, probes: &[PathBuf]) {
-    let r = Repo::new();
-    let t = match entries {
-        Some(e) => raw_tree(&r, e),
-        None => "0123456789abcdef0123456789abcdef01234567".into(),
-    };
-    let rf = crafted_snapshot(&r, &t);
-    let index = fs::read(r.dir().join(".git/index")).unwrap();
-    let o = r.monk(&["restore", &rf, "--index"]);
-    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
-    assert_eq!(fs::read_to_string(r.dir().join("a.txt")).unwrap(), "one\n", "a.txt unchanged");
-    for p in probes {
-        assert!(!p.exists(), "{} was written", p.display());
-    }
-    assert_eq!(fs::read(r.dir().join(".git/index")).unwrap(), index, "index unchanged");
-}
-
-#[test]
-fn a_staged_state_with_a_missing_tree_is_refused_before_any_write() {
-    refused_before_any_write(None, &[]);
-}
-
-#[test]
-fn a_staged_state_with_a_dotdot_path_is_refused_before_any_write() {
-    let r = Repo::new();
-    refused_before_any_write(Some(&[("../escape.txt", "x\n")]), &[r.0.join("escape.txt")]);
-}
-
-#[test]
-fn a_staged_state_with_a_dot_git_path_is_refused_before_any_write() {
-    let r = Repo::new();
-    refused_before_any_write(Some(&[(".git/hooks/evil", "x\n")]), &[r.dir().join(".git/hooks/evil")]);
-}
-
-#[test]
-fn a_staged_state_with_an_absolute_path_is_refused_before_any_write() {
-    let r = Repo::new();
-    // Unix: an absolute path under the scratch repo. Windows: a drive path.
-    let (name, target) = if cfg!(windows) {
-        ("C:/monk-abs-target.txt".to_string(), PathBuf::from("C:/monk-abs-target.txt"))
-    } else {
-        let t = r.0.join("abs-target.txt");
-        (t.to_string_lossy().into_owned(), t)
-    };
-    refused_before_any_write(Some(&[(&name, "x\n")]), &[target]);
-}
-
-#[test]
-fn restore_index_of_an_old_snapshot_survives_gc() {
-    let r = Repo::new();
-    // The staged blob differs from the working file, so only the index commit holds it.
-    r.write("a.txt", "staged\n");
-    r.git(&["add", "a.txt"]);
-    r.write("a.txt", "later\n");
-    let rf = field(&r.snap(&["--task", "gc"]), "ref");
-    r.git(&["reset", "-q", "--hard"]);
-    r.git(&["gc", "--prune=now", "-q"]);
-    let o = r.monk(&["restore", &rf, "--index"]);
-    assert!(o.status.success(), "{}", err(&o));
-    assert!(r.git(&["diff", "--cached"]).contains("+staged"), "the staged edit is back");
-    let fsck = r.run("git", &["fsck", "--unreachable"]);
-    assert!(
-        !String::from_utf8_lossy(&fsck.stdout).contains("unreachable tree"),
-        "{}",
-        String::from_utf8_lossy(&fsck.stdout)
-    );
-}
-
-#[test]
-fn stage_then_revert_on_disk_is_not_clean_and_restore_index_brings_it_back() {
-    let r = Repo::new();
-    r.write("a.txt", "edit\n");
-    r.git(&["add", "a.txt"]);
-    r.write("a.txt", "one\n");
-    let out = r.snap(&["--task", "sv"]);
-    assert_eq!(field(&out, "ref"), "refs/monk/sv/1", "not clean, so a ref is made: {out}");
-    r.git(&["reset", "-q", "--hard"]);
-    let o = r.monk(&["restore", "refs/monk/sv/1", "--index"]);
-    assert!(o.status.success(), "{}", err(&o));
-    assert!(r.git(&["diff", "--cached"]).contains("+edit"), "the staged edit is back");
-}
-
 /// The number in `"files":N` of a snap output.
 fn snap_files(out: &str) -> usize {
     let s = out.split("\"files\":").nth(1).unwrap();
@@ -594,4 +453,24 @@ fn a_symlink_counts_once_in_snap_and_restore() {
     let out = r.snap(&["--task", "sl"]);
     assert_eq!(snap_files(&out), 1, "{out}");
     assert_eq!(restore_files(&r, &field(&out, "ref")), "[\"link\"]");
+}
+
+#[test]
+fn a_staged_state_is_saved_as_the_second_parent_and_survives_gc() {
+    let r = Repo::new();
+    // The staged blob differs from the working file, so only the index parent holds it.
+    r.write("a.txt", "staged\n");
+    r.git(&["add", "a.txt"]);
+    r.write("a.txt", "later\n");
+    let rf = field(&r.snap(&["--task", "gc"]), "ref");
+    assert_eq!(r.git(&["show", &format!("{rf}^2:a.txt")]), "staged\n", "the index parent holds the staged blob");
+    r.git(&["reset", "-q", "--hard"]);
+    r.git(&["gc", "--prune=now", "-q"]);
+    assert_eq!(r.git(&["show", &format!("{rf}^2:a.txt")]), "staged\n", "the index parent survives gc");
+    let fsck = r.run("git", &["fsck", "--unreachable"]);
+    assert!(
+        !String::from_utf8_lossy(&fsck.stdout).contains("unreachable tree"),
+        "{}",
+        String::from_utf8_lossy(&fsck.stdout)
+    );
 }

@@ -58,16 +58,12 @@ enum Command {
     ///
     /// The file count is one rule, also used by snap: changed paths, deletes counted, a rename counted once.
     ///
-    /// --index also puts back the staged state saved with the snapshot. It is whole-snapshot only (not with paths).
     Restore {
         /// The snapshot ref or sha, for example refs/monk/main/1.
         r#ref: String,
         /// Restore into a new worktree at this folder (HEAD, detached). Works on a dirty tree.
         #[arg(long, value_name = "DIR")]
         into_new_worktree: Option<std::path::PathBuf>,
-        /// Also put back the staged state (the index) that the snapshot saved.
-        #[arg(long)]
-        index: bool,
         /// Restore only these paths.
         #[arg(last = true)]
         paths: Vec<String>,
@@ -103,10 +99,10 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Command::Restore { r#ref, into_new_worktree, index, paths } => {
+        Command::Restore { r#ref, into_new_worktree, paths } => {
             let res = top()
                 .map_err(restore::Fail::Error)
-                .and_then(|t| restore::restore(&t, &r#ref, into_new_worktree.as_deref(), &paths, index));
+                .and_then(|t| restore::restore(&t, &r#ref, into_new_worktree.as_deref(), &paths));
             let (code, msg) = match res {
                 Ok(d) => {
                     println!("{}", restore::json(&d));
