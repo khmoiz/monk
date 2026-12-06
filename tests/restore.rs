@@ -3,7 +3,9 @@ use std::fs;
 use std::process::Command;
 
 mod common;
-use common::{err, field, Repo, BIN};
+#[cfg(feature = "test-hooks")]
+use common::BIN;
+use common::{err, field, Repo};
 
 /// Exit codes from README.md.
 const REFUSED: i32 = 4;
@@ -254,6 +256,7 @@ fn a_clean_filter_does_not_change_the_snapshot_or_the_restore() {
 }
 
 #[test]
+#[cfg(feature = "test-hooks")] // Uses MONK_TEST_CHANGE_AFTER_WRITE, a test-hooks build only.
 fn a_file_changed_after_the_write_exits_5_and_names_it() {
     let r = Repo::new();
     let rf = snapped(&r);
@@ -377,6 +380,7 @@ fn a_file_without_a_sum_is_unchecked_and_not_verified() {
 }
 
 #[test]
+#[cfg(feature = "test-hooks")] // Uses MONK_TEST_CHANGE_AFTER_WRITE, a test-hooks build only.
 fn a_mismatch_names_the_written_files_and_how_to_recover() {
     let r = Repo::new();
     let rf = snapped(&r);
