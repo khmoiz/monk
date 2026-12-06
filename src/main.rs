@@ -72,6 +72,9 @@ enum Command {
         /// Restore only these paths.
         #[arg(last = true)]
         paths: Vec<String>,
+        /// Also print git's own output for a conflict, on stderr.
+        #[arg(long)]
+        verbose: bool,
     },
     /// Pre-tool hook for Hermes `pre_tool_call` and Claude Code `PreToolUse`. Reads one JSON object on stdin.
     ///
@@ -109,7 +112,7 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Command::Restore { r#ref, into_new_worktree, index, paths } => {
+        Command::Restore { r#ref, into_new_worktree, index, paths, verbose } => {
             let res = top()
                 .map_err(restore::Fail::Error)
                 .and_then(|t| restore::restore(&t, &r#ref, into_new_worktree.as_deref(), index, &paths));
@@ -119,7 +122,10 @@ fn main() -> ExitCode {
                     return ExitCode::from(OK);
                 }
                 Err(restore::Fail::Refused(e)) => (REFUSED, e),
-                Err(restore::Fail::Conflict(f)) => {
+                Err(restore::Fail::Conflict(f, detail)) => {
+                    if verbose && !detail.is_empty() {
+                        eprintln!("git: {detail}");
+                    }
                     (CONFLICT, format!("conflict, fix the markers in: {}", f.join(", ")))
                 }
                 Err(restore::Fail::Mismatch(m)) => {

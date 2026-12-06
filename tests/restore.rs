@@ -555,3 +555,50 @@ fn a_staged_secret_makes_the_repeat_snap_unchanged() {
     let second = r.snap(&["--task", "rep"]);
     assert!(second.contains("\"unchanged\":true"), "{second}");
 }
+
+/// Item 3: a path that matches no file in the snapshot exits 1 and names it. Nothing is written.
+#[test]
+fn a_path_that_matches_no_file_exits_1_and_names_it() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let o = r.monk(&["restore", &rf, "--", "nosuch.txt"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("nosuch.txt"), "{}", err(&o));
+    assert_eq!(fs::read_to_string(r.dir().join("a.txt")).unwrap(), "one\n");
+    assert!(!r.dir().join("new.txt").exists(), "nothing written");
+}
+
+/// Item 2: a snapshot that kept no staged state names the recorded reason.
+#[test]
+fn a_snapshot_without_staged_state_names_the_skip_reason() {
+    let r = Repo::new();
+    let head = r.git(&["rev-parse", "HEAD"]).trim().to_string();
+    let tree = r.git(&["rev-parse", "HEAD^{tree}"]).trim().to_string();
+    let msg =
+        "monk snap skip\n\nMonk-Task: skip\nMonk-Event: test\nMonk-Raw: 1\nMonk-Skipped: keys.txt (secret (staged))\n";
+    let c = feed(&r, &["commit-tree", &tree, "-p", &head, "-F", "-"], msg).trim().to_string();
+    r.git(&["update-ref", "refs/monk/skip/1", &c]);
+    let o = r.monk(&["restore", "--index", "refs/monk/skip/1"]);
+    assert_eq!(o.status.code(), Some(REFUSED), "{}", err(&o));
+    assert!(err(&o).contains("index: skipped, reason: secret"), "{}", err(&o));
+}
+
+/// Item 4: the conflict message is one line. git's own output shows only with --verbose.
+#[test]
+fn a_conflict_message_is_one_line_and_verbose_shows_git() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    r.write("a.txt", "newer commit\n");
+    r.git(&["commit", "-q", "-am", "newer"]);
+    let o = r.monk(&["restore", &rf]);
+    assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
+    assert_eq!(err(&o).trim_end().lines().count(), 1, "one line: {}", err(&o));
+    // A second repo: the first run left conflict markers, so the tree is dirty there.
+    let v_repo = Repo::new();
+    let rf = snapped(&v_repo);
+    v_repo.write("a.txt", "newer commit\n");
+    v_repo.git(&["commit", "-q", "-am", "newer"]);
+    let v = v_repo.monk(&["restore", &rf, "--verbose"]);
+    assert_eq!(v.status.code(), Some(CONFLICT), "{}", err(&v));
+    assert!(err(&v).lines().count() > 1, "git output with --verbose: {}", err(&v));
+}
