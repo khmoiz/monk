@@ -501,9 +501,13 @@ fn a_staged_state_with_a_dot_git_path_is_refused_before_any_write() {
 #[test]
 fn a_staged_state_with_an_absolute_path_is_refused_before_any_write() {
     let r = Repo::new();
-    let target = r.0.join("abs-target.txt");
-    let name = target.to_string_lossy().into_owned();
-    assert!(name.starts_with('/'), "the test needs an absolute path: {name}");
+    // Unix: an absolute path under the scratch repo. Windows: a drive path.
+    let (name, target) = if cfg!(windows) {
+        ("C:/monk-abs-target.txt".to_string(), PathBuf::from("C:/monk-abs-target.txt"))
+    } else {
+        let t = r.0.join("abs-target.txt");
+        (t.to_string_lossy().into_owned(), t)
+    };
     refused_before_any_write(Some(&[(&name, "x\n")]), &[target]);
 }
 
