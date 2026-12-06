@@ -101,6 +101,9 @@ fn main() -> ExitCode {
                 Err(restore::Fail::Conflict(f)) => {
                     (CONFLICT, format!("conflict, fix the markers in: {}", f.join(", ")))
                 }
+                Err(restore::Fail::Mismatch(f)) => {
+                    (CONFLICT, format!("written bytes differ from the snapshot sha256, check: {}", f.join(", ")))
+                }
                 Err(restore::Fail::Error(e)) => (ERROR, e),
             };
             eprintln!("monk restore: {msg}");

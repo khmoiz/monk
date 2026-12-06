@@ -2,7 +2,7 @@
 use std::fs;
 
 mod common;
-use common::{err, field, Repo};
+use common::{err, field, Repo, BIN};
 
 /// Exit codes from README.md.
 const REFUSED: i32 = 4;
@@ -152,4 +152,86 @@ fn a_conflicting_restore_changes_only_the_conflict_files() {
     // Only a.txt carries markers. The clean parts of the snapshot are not written.
     assert_eq!(r.git(&["status", "--porcelain"]), "UU a.txt\n");
     assert!(!r.dir().join("new.txt").exists() && !r.dir().join("b.txt").exists());
+}
+
+/// A snapshot whose bytes are the file's real bytes, with a sha256 that matches them.
+#[test]
+fn crlf_bytes_under_text_auto_come_back_exact_and_checked() {
+    let r = Repo::new();
+    r.write(".gitattributes", "* text=auto eol=lf\n");
+    r.git(&["add", "-A"]);
+    r.git(&["commit", "-q", "-m", "attrs"]);
+    r.write("crlf.txt", "a\r\nb\r\n");
+    let out = r.snap(&["--task", "crlf"]);
+    let sha = field(&out, "sha");
+    let msg = r.git(&["log", "-1", "--format=%B", &sha]);
+    assert!(msg.contains("Monk-Raw: 1\n"), "{msg}");
+    assert!(
+        msg.contains("Monk-Sha256: 58055bdcc73787eb88c78d36f0b4939e9c5dc1c3ad17e25cc85a6833cf1a0cab crlf.txt\n"),
+        "{msg}"
+    );
+    assert_eq!(r.git(&["cat-file", "blob", &format!("{sha}:crlf.txt")]), "a\r\nb\r\n", "snap stores the raw bytes");
+    fs::remove_file(r.dir().join("crlf.txt")).unwrap();
+    let o = r.monk(&["restore", &field(&out, "ref")]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(fs::read(r.dir().join("crlf.txt")).unwrap(), b"a\r\nb\r\n", "same bytes on disk");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("\"verified\":true"), "{}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
+fn ident_keyword_comes_back_as_written() {
+    let r = Repo::new();
+    r.write(".gitattributes", "id.txt ident\n");
+    r.git(&["add", "-A"]);
+    r.git(&["commit", "-q", "-m", "attrs"]);
+    r.write("id.txt", "$Id: stale $\n");
+    let rf = field(&r.snap(&["--task", "id"]), "ref");
+    fs::remove_file(r.dir().join("id.txt")).unwrap();
+    let o = r.monk(&["restore", &rf]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(fs::read_to_string(r.dir().join("id.txt")).unwrap(), "$Id: stale $\n");
+}
+
+#[test]
+fn a_clean_filter_does_not_change_the_snapshot_or_the_restore() {
+    let r = Repo::new();
+    r.write(".gitattributes", "*.up filter=shout\n");
+    r.git(&["config", "filter.shout.clean", "tr a-z A-Z"]);
+    r.git(&["config", "filter.shout.smudge", "cat"]);
+    r.git(&["add", "-A"]);
+    r.git(&["commit", "-q", "-m", "attrs"]);
+    r.write("x.up", "lower\n");
+    let out = r.snap(&["--task", "flt"]);
+    let sha = field(&out, "sha");
+    assert_eq!(r.git(&["cat-file", "blob", &format!("{sha}:x.up")]), "lower\n", "no clean filter on snap");
+    fs::remove_file(r.dir().join("x.up")).unwrap();
+    let o = r.monk(&["restore", &field(&out, "ref")]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(fs::read_to_string(r.dir().join("x.up")).unwrap(), "lower\n");
+}
+
+#[test]
+fn a_file_changed_after_the_write_exits_5_and_names_it() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let o = r.cmd(BIN, &["restore", &rf]).env("MONK_TEST_CHANGE_AFTER_WRITE", "a.txt").output().unwrap();
+    assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
+    assert!(err(&o).contains("a.txt") && err(&o).contains("sha256"), "{}", err(&o));
+    assert!(o.stdout.is_empty(), "no JSON on a mismatch");
+}
+
+#[test]
+fn an_old_snapshot_without_the_raw_trailer_says_not_verified() {
+    let r = Repo::new();
+    r.write("old.txt", "old\n");
+    r.git(&["add", "old.txt"]);
+    let tree = r.git(&["write-tree"]);
+    let c = r.git(&["commit-tree", tree.trim(), "-p", "HEAD", "-m", "monk snap old\n\nMonk-Task: old\n"]);
+    r.git(&["update-ref", "refs/monk/old/1", c.trim()]);
+    r.git(&["reset", "-q"]);
+    fs::remove_file(r.dir().join("old.txt")).unwrap();
+    let o = r.monk(&["restore", "refs/monk/old/1"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("\"verified\":false"));
+    assert_eq!(fs::read_to_string(r.dir().join("old.txt")).unwrap(), "old\n");
 }

@@ -21,7 +21,8 @@ What it does:
 - It uses a temporary index (`GIT_INDEX_FILE`) and `git add -A`. So it obeys `.gitignore`.
 - It makes the commit with `write-tree` and `commit-tree`. The parent is HEAD.
 - It creates the ref only when the ref does not exist. Two snaps on one task get two numbers.
-- It writes trailers: `Monk-Task`, `Monk-Event`, `Monk-Session`, `Monk-Next`, `Monk-Git-State` and `Monk-Skipped`.
+- It stores the raw bytes of each regular file (`git hash-object --no-filters`). No clean filter, `text=auto`, `eol` or `ident` rule changes what is stored. A symlink keeps its target text.
+- It writes trailers: `Monk-Task`, `Monk-Event`, `Monk-Session`, `Monk-Next`, `Monk-Git-State`, `Monk-Skipped`, `Monk-Raw: 1` and one `Monk-Sha256: <hex> <path>` for each regular file. The sha256 sums sit in the commit message, not in the tree, so restore never writes them to a file.
 - It snaps during a merge, rebase or cherry-pick too. `Monk-Git-State` records the state.
 - It scans the new file content with `gitleaks dir`. It leaves out each file with a finding and names it.
 - It leaves out each file whose name has a control character, for example a newline. The reason is `unsafe name`.
@@ -44,7 +45,10 @@ What it does not do:
 What it does:
 
 - It applies the diff from the snapshot parent to the snapshot with `git apply --3way`. It works like `git stash apply`.
-- It leaves the restored changes unstaged.
+- It leaves restored changes unstaged.
+- For a snapshot with `Monk-Raw: 1`, it writes each file's stored bytes. No smudge filter, `ident` or `eol` rule changes them. Then it checks each written file against its `Monk-Sha256` sum. "Hash-checked" means this check passed. A mismatch exits 5 and names the files. The written bytes stay on disk.
+- JSON `verified` is `true` only after that check passed. An older snapshot without `Monk-Raw` has `verified: false`, because no sums exist.
+- An LFS pointer file stays a pointer. monk does not download LFS content.
 - With paths after `--`, it restores only those paths.
 - With `--into-new-worktree <dir>`, it makes a new worktree at HEAD (detached) and restores there.
 - It writes all files or none. On a conflict, it writes conflict markers only into the files that conflict and names them. It writes no other file. The exit code is 5.
@@ -79,7 +83,7 @@ monk writes results to stdout. It writes each error message to stderr.
 | 2 | Usage error from the argument parser, for example an unknown flag. |
 | 3 | The subcommand is not built yet (`brief`). |
 | 4 | `restore` refused and changed nothing: the tree is dirty, or `index.lock` exists. |
-| 5 | `restore` stopped on a conflict. The files with conflict markers are on stderr. |
+| 5 | `restore` stopped on a conflict, or a restored file does not match its hash. The files are on stderr. |
 | 101 | A bug in monk (a Rust panic). Please file an issue. |
 
 Other codes do not come from monk. These codes are stable.
