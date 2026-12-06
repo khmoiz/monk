@@ -101,6 +101,10 @@ fn main() -> ExitCode {
                 Err(restore::Fail::Conflict(f)) => {
                     (CONFLICT, format!("conflict, fix the markers in: {}", f.join(", ")))
                 }
+                Err(restore::Fail::Mismatch(m)) => {
+                    println!("{}", m.json());
+                    (CONFLICT, m.message())
+                }
                 Err(restore::Fail::Error(e)) => (ERROR, e),
             };
             eprintln!("monk restore: {msg}");

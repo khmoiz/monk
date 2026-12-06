@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::git::{git, js, line, rev, run, run_in, split0, EMPTY_TREE};
+use crate::git::{git, js, line, rev, run, run_in, sha256_hex, split0, EMPTY_TREE};
 
 /// Max bytes of new file content in one snapshot.
 pub const CAP: u64 = 20 * 1024 * 1024;
@@ -160,11 +160,46 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
     let (bad, safe): (Vec<String>, Vec<String>) = files.iter().cloned().partition(|f| f.chars().any(char::is_control));
     let mut skipped: Vec<(String, &'static str)> = bad.into_iter().map(|f| (f, "unsafe name")).collect();
 
-    // The exact bytes in the temporary index go to a folder, for the size cap and the scan.
+    // Raw bytes. Each regular file is hashed from disk with no filters, so text=auto, eol, ident and
+    // filter attributes never change what is stored. Symlinks keep their index entry (the target text).
+    let mut sums: Vec<(String, String)> = Vec::new();
     if !safe.is_empty() {
-        let prefix = format!("--prefix={}/", files_dir.to_string_lossy());
-        let list: Vec<u8> = safe.iter().flat_map(|f| f.bytes().chain([0])).collect();
-        g(&["checkout-index", "-z", "--stdin", &prefix], Some(&list))?;
+        let safe_set: BTreeSet<&String> = safe.iter().collect();
+        let mut info: Vec<u8> = Vec::new();
+        for ent in split0(&g(&["ls-files", "-s", "-z"], None)?) {
+            let Some((meta, path)) = ent.split_once('\t') else { continue };
+            let Some(mode) = meta.split(' ').next() else { continue };
+            if (mode != "100644" && mode != "100755") || !safe_set.contains(&path.to_string()) {
+                continue;
+            }
+            let mut c = git(top);
+            c.args(["hash-object", "-w", "--no-filters"]).arg(top.join(path));
+            let sha = line(c)?;
+            info.extend(format!("{mode} {sha}\t{path}").bytes().chain([0]));
+        }
+        g(&["update-index", "-z", "--index-info"], Some(&info))?;
+
+        // The raw bytes go to a folder, for the size cap and the scan. A read error stops the snap:
+        // an empty file would hide a secret from the scan.
+        for f in &safe {
+            let p = top.join(f);
+            let bytes = match fs::symlink_metadata(&p).map_err(|e| e.to_string())? {
+                m if m.file_type().is_symlink() => {
+                    fs::read_link(&p).map_err(|e| e.to_string())?.to_string_lossy().into_owned().into_bytes()
+                }
+                m if m.is_file() => {
+                    let data = fs::read(&p).map_err(|e| e.to_string())?;
+                    sums.push((f.clone(), sha256_hex(&data)));
+                    data
+                }
+                _ => continue,
+            };
+            let dst = files_dir.join(f);
+            if let Some(d) = dst.parent() {
+                fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            fs::write(&dst, bytes).map_err(|e| e.to_string())?;
+        }
         let mut sized: Vec<(u64, &String)> =
             safe.iter().map(|f| (fs::symlink_metadata(files_dir.join(f)).map(|m| m.len()).unwrap_or(0), f)).collect();
         sized.sort();
@@ -213,6 +248,13 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
         msg += &format!("Monk-Next: {}\n", one_line(n));
     }
     msg += &format!("Monk-Git-State: {state}\n");
+    // Raw snapshots: restore checks the written bytes against these sha256 sums. They sit in the
+    // message, not in the tree, so restore never writes them to a file.
+    msg += "Monk-Raw: 1\n";
+    sums.retain(|(f, _)| !skipped.iter().any(|(s, _)| s == f));
+    for (f, sha) in &sums {
+        msg += &format!("Monk-Sha256: {sha} {}\n", one_line(f));
+    }
     for (f, why) in &skipped {
         msg += &format!("Monk-Skipped: {} ({why})\n", one_line(f));
     }
