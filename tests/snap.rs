@@ -206,3 +206,58 @@ fn default_push_sends_no_monk_ref() {
     let refs = r.git(&["ls-remote", "origin"]);
     assert!(refs.contains("refs/heads/main") && !refs.contains("refs/monk"), "{refs}");
 }
+
+#[cfg(unix)] // Windows forbids a newline in a file name.
+#[test]
+fn a_file_name_with_a_newline_is_left_out_as_unsafe() {
+    let r = Repo::new();
+    let key = format!("{}{}", "AKIA", "QYLPMN5HHHFPZAM2");
+    r.write("x\nconf.txt", &format!("aws_access_key_id = {key}\n"));
+    r.write("ok.txt", "nothing here\n");
+    let out = r.snap(&["--task", "nl"]);
+    assert!(out.contains("{\"path\":\"x\\nconf.txt\",\"reason\":\"unsafe name\"}"), "{out}");
+    let files = r.git(&["ls-tree", "-r", "-z", "--name-only", &field(&out, "sha")]);
+    assert!(!files.contains("conf.txt") && files.contains("ok.txt"), "{files:?}");
+}
+
+/// A fake gitleaks that reports `nosuch.txt`, a path that is not in the snapshot.
+#[cfg(unix)]
+fn forged_scan(r: &Repo) -> (Output, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = r.0.join("fake-gitleaks");
+    let script = "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  [ \"$1\" = -r ] && printf 'nosuch.txt\\n' > \"$2\"\n  shift\ndone\nexit 0\n";
+    fs::write(&fake, script).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp = r.0.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    r.write("a.txt", "edit\n");
+    let mut c = Command::new(BIN);
+    c.args(["snap", "--task", "f"]).current_dir(r.dir()).env("MONK_GITLEAKS", &fake).env("TMPDIR", &tmp);
+    env(&mut c, &r.0);
+    (c.output().unwrap(), tmp)
+}
+
+#[cfg(unix)] // The fake gitleaks is a shell script.
+#[test]
+fn an_unmatched_finding_stops_the_snap_with_no_ref() {
+    let r = Repo::new();
+    let (o, _) = forged_scan(&r);
+    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("matches no file"));
+    assert_eq!(r.git(&["for-each-ref", "refs/monk"]), "", "no ref");
+}
+
+#[cfg(unix)] // Uses the fake gitleaks above to reach an error after the temporary files exist.
+#[test]
+fn an_error_removes_the_temporary_index_and_scan_folder() {
+    let r = Repo::new();
+    let (o, tmp) = forged_scan(&r);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0, "scan folder left in TMPDIR");
+    let left: Vec<_> = fs::read_dir(r.dir().join(".git"))
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("monk-"))
+        .collect();
+    assert!(left.is_empty(), "temporary index left: {left:?}");
+}

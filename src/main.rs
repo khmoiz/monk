@@ -6,7 +6,9 @@ use clap::{Parser, Subcommand};
 mod git;
 mod snap;
 
-/// Exit code of a subcommand that is not built yet. It differs from clap's usage error (2).
+/// Exit codes. They are stable: README.md lists them. clap uses 2 for a usage error.
+const OK: u8 = 0;
+const ERROR: u8 = 1;
 const NOT_BUILT: u8 = 3;
 
 /// Local, agent-first state for CLI coding agents: checkpoints, resume and decision-linked rollback.
@@ -58,11 +60,11 @@ fn main() -> ExitCode {
             return match res {
                 Ok(s) => {
                     println!("{}", if plain { snap::plain(&s) } else { snap::json(&s) });
-                    ExitCode::SUCCESS
+                    ExitCode::from(OK)
                 }
                 Err(e) => {
                     eprintln!("monk snap: {e}");
-                    ExitCode::FAILURE
+                    ExitCode::from(ERROR)
                 }
             };
         }

@@ -92,15 +92,20 @@ fn default_task(top: &Path) -> String {
     "detached".into()
 }
 
+/// The gitleaks program. `MONK_GITLEAKS` can name another path (tests use it).
+fn gitleaks() -> Command {
+    Command::new(std::env::var_os("MONK_GITLEAKS").unwrap_or_else(|| "gitleaks".into()))
+}
+
 /// Files with a gitleaks finding, relative to `dir`. None when gitleaks is not installed.
 fn scan(dir: &Path, tmp: &Path) -> Result<Option<BTreeSet<String>>, String> {
-    if Command::new("gitleaks").arg("version").output().is_err() {
+    if gitleaks().arg("version").output().is_err() {
         return Ok(None);
     }
     let tpl = tmp.join("report.tmpl");
     let report = tmp.join("report.txt");
     fs::write(&tpl, "{{range .}}{{.File}}\n{{end}}").map_err(|e| e.to_string())?;
-    let mut c = Command::new("gitleaks");
+    let mut c = gitleaks();
     c.arg("dir").arg(dir).args(["--no-banner", "--redact", "--exit-code", "0"]);
     c.args(["-f", "template", "--report-template"]).arg(&tpl).arg("-r").arg(&report);
     run(c).map_err(|e| format!("gitleaks failed: {e}"))?;
@@ -149,13 +154,17 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
     let names = g(&[&diff[..], &["--diff-filter=d", base]].concat(), None)?;
     let files = split0(&names);
 
+    // A name with a control character can break the one-path-per-line scan report. Leave it out.
+    let (bad, safe): (Vec<String>, Vec<String>) = files.iter().cloned().partition(|f| f.chars().any(char::is_control));
+    let mut skipped: Vec<(String, &'static str)> = bad.into_iter().map(|f| (f, "unsafe name")).collect();
+
     // The exact bytes in the temporary index go to a folder, for the size cap and the scan.
-    let mut skipped: Vec<(String, &'static str)> = Vec::new();
-    if !files.is_empty() {
+    if !safe.is_empty() {
         let prefix = format!("--prefix={}/", files_dir.to_string_lossy());
-        g(&["checkout-index", "-z", "--stdin", &prefix], Some(&names))?;
+        let list: Vec<u8> = safe.iter().flat_map(|f| f.bytes().chain([0])).collect();
+        g(&["checkout-index", "-z", "--stdin", &prefix], Some(&list))?;
         let mut sized: Vec<(u64, &String)> =
-            files.iter().map(|f| (fs::metadata(files_dir.join(f)).map(|m| m.len()).unwrap_or(0), f)).collect();
+            safe.iter().map(|f| (fs::metadata(files_dir.join(f)).map(|m| m.len()).unwrap_or(0), f)).collect();
         sized.sort();
         let mut total = 0;
         for (len, f) in sized {
@@ -167,7 +176,11 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
         }
         match scan(&files_dir, &tmp.dir)? {
             Some(found) => {
-                for f in files.iter().filter(|f| found.contains(*f)) {
+                // Fail closed: a finding that names no file here could hide a secret.
+                if let Some(f) = found.iter().find(|f| !safe.contains(f)) {
+                    return Err(format!("a gitleaks finding matches no file: {f:?}. No snapshot made"));
+                }
+                for f in safe.iter().filter(|f| found.contains(*f)) {
                     skipped.push((f.clone(), "secret"));
                 }
             }
