@@ -1,71 +1,13 @@
 //! `monk snap` on scratch repos in the temp folder. Names and paths are invented.
 use std::fs;
+#[cfg(unix)] // Only the Unix tests use these.
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Output;
 
-const BIN: &str = env!("CARGO_BIN_EXE_monk");
-
-/// A scratch repo. Drop removes it.
-struct Repo(PathBuf);
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn env(c: &mut Command, root: &Path) {
-    let cfg = root.join("gitconfig");
-    let _ = fs::write(&cfg, "");
-    c.env("GIT_CONFIG_GLOBAL", cfg).env("GIT_CONFIG_NOSYSTEM", "1");
-    for (k, v) in [("NAME", "Test Person"), ("EMAIL", "test@example.invalid")] {
-        c.env(format!("GIT_AUTHOR_{k}"), v).env(format!("GIT_COMMITTER_{k}"), v);
-    }
-}
-
-impl Repo {
-    fn new() -> Repo {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let name = format!("monk-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
-        let root = std::env::temp_dir().join(name);
-        fs::create_dir_all(root.join("w")).unwrap();
-        let r = Repo(root);
-        r.git(&["init", "-q", "-b", "main"]);
-        r.write(".gitignore", "*.log\n");
-        r.write("a.txt", "one\n");
-        r.git(&["add", "-A"]);
-        r.git(&["commit", "-q", "-m", "first"]);
-        r
-    }
-    fn dir(&self) -> PathBuf {
-        self.0.join("w")
-    }
-    fn write(&self, f: &str, s: &str) {
-        fs::write(self.dir().join(f), s).unwrap();
-    }
-    fn run(&self, prog: &str, args: &[&str]) -> Output {
-        let mut c = Command::new(prog);
-        c.args(args).current_dir(self.dir());
-        env(&mut c, &self.0);
-        c.output().unwrap()
-    }
-    fn git(&self, args: &[&str]) -> String {
-        let o = self.run("git", args);
-        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
-        String::from_utf8(o.stdout).unwrap()
-    }
-    fn snap(&self, args: &[&str]) -> String {
-        let o = self.run(BIN, &[&["snap", "--allow-no-scan"][..], args].concat());
-        assert!(o.status.success(), "snap: {}", String::from_utf8_lossy(&o.stderr));
-        String::from_utf8(o.stdout).unwrap()
-    }
-}
-
-fn field(json: &str, key: &str) -> String {
-    let start = json.find(&format!("\"{key}\":\"")).unwrap() + key.len() + 4;
-    json[start..start + json[start..].find('"').unwrap()].to_string()
-}
+mod common;
+use common::{env, field, Repo, BIN};
 
 #[test]
 fn snap_leaves_head_index_and_status_identical() {
@@ -237,7 +179,7 @@ fn forged_scan(r: &Repo) -> (Output, PathBuf) {
     (c.output().unwrap(), tmp)
 }
 
-#[cfg(unix)] // The fake gitleaks is a shell script.
+#[cfg(all(unix, feature = "test-hooks"))] // The fake gitleaks is a shell script. Only test-hooks builds read MONK_GITLEAKS.
 #[test]
 fn an_unmatched_finding_stops_the_snap_with_no_ref() {
     let r = Repo::new();
@@ -247,7 +189,7 @@ fn an_unmatched_finding_stops_the_snap_with_no_ref() {
     assert_eq!(r.git(&["for-each-ref", "refs/monk"]), "", "no ref");
 }
 
-#[cfg(unix)] // Uses the fake gitleaks above to reach an error after the temporary files exist.
+#[cfg(all(unix, feature = "test-hooks"))] // Uses the fake gitleaks above to reach an error after the temporary files exist.
 #[test]
 fn an_error_removes_the_temporary_index_and_scan_folder() {
     let r = Repo::new();
@@ -260,4 +202,28 @@ fn an_error_removes_the_temporary_index_and_scan_folder() {
         .filter(|n| n.starts_with("monk-"))
         .collect();
     assert!(left.is_empty(), "temporary index left: {left:?}");
+}
+
+/// A build without the test-hooks feature (each release build) ignores MONK_GITLEAKS.
+/// CI runs this test in a release build: `cargo test --release --test snap`.
+#[cfg(all(unix, not(feature = "test-hooks")))]
+#[test]
+fn a_build_without_test_hooks_ignores_monk_gitleaks() {
+    let r = Repo::new();
+    let (o, _) = forged_scan(&r);
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(!e.contains("matches no file"), "the fake gitleaks ran: {e}");
+}
+
+#[cfg(unix)] // Windows needs extra rights for a symlink.
+#[test]
+fn the_size_cap_counts_a_symlink_not_its_target() {
+    let r = Repo::new();
+    let big = r.0.join("big.bin");
+    fs::write(&big, vec![7u8; 21 * 1024 * 1024]).unwrap();
+    std::os::unix::fs::symlink(&big, r.dir().join("link")).unwrap();
+    let out = r.snap(&["--task", "ln"]);
+    assert!(!out.contains("\"size\""), "{out}");
+    let files = r.git(&["ls-tree", "-r", "--name-only", &field(&out, "sha")]);
+    assert!(files.contains("link"), "{files}");
 }

@@ -1,15 +1,19 @@
-//! The binary: `snap`, and the subcommands that are not built yet.
+//! The binary: `snap`, `restore`, `log`, and the subcommands that are not built yet.
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
 mod git;
+mod log;
+mod restore;
 mod snap;
 
 /// Exit codes. They are stable: README.md lists them. clap uses 2 for a usage error.
 const OK: u8 = 0;
 const ERROR: u8 = 1;
 const NOT_BUILT: u8 = 3;
+const REFUSED: u8 = 4;
+const CONFLICT: u8 = 5;
 
 /// Local, agent-first state for CLI coding agents: checkpoints, resume and decision-linked rollback.
 #[derive(Parser)]
@@ -42,21 +46,37 @@ enum Command {
         #[arg(long)]
         plain: bool,
     },
-    /// Restore a checkpoint (not built yet).
-    Restore,
+    /// Apply a snapshot (3-way, against its parent) onto HEAD. Refuses a dirty tree and an index.lock.
+    Restore {
+        /// The snapshot ref or sha, for example refs/monk/main/1.
+        r#ref: String,
+        /// Restore into a new worktree at this folder (HEAD, detached). Works on a dirty tree.
+        #[arg(long, value_name = "DIR")]
+        into_new_worktree: Option<std::path::PathBuf>,
+        /// Restore only these paths.
+        #[arg(last = true)]
+        paths: Vec<String>,
+    },
     /// Write the resume brief for the next session (not built yet).
     Brief,
-    /// Show the snapshot log (not built yet).
-    Log,
+    /// Print the snapshots as JSON lines, ordered by task and <n>.
+    Log {
+        /// Only this task.
+        #[arg(long)]
+        task: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
+    let top = || {
+        let mut c = std::process::Command::new("git");
+        c.args(["rev-parse", "--show-toplevel"]);
+        git::line(c).map(std::path::PathBuf::from)
+    };
     let name = match Cli::parse().command {
         Command::Snap { task, session, next, event, allow_no_scan, plain } => {
             let o = snap::Opts { task, session, next, event, allow_no_scan };
-            let mut c = std::process::Command::new("git");
-            c.args(["rev-parse", "--show-toplevel"]);
-            let res = git::line(c).and_then(|top| snap::snap(std::path::Path::new(&top), &o));
+            let res = top().and_then(|top| snap::snap(&top, &o));
             return match res {
                 Ok(s) => {
                     println!("{}", if plain { snap::plain(&s) } else { snap::json(&s) });
@@ -68,9 +88,37 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Command::Restore => "restore",
+        Command::Restore { r#ref, into_new_worktree, paths } => {
+            let res = top()
+                .map_err(restore::Fail::Error)
+                .and_then(|t| restore::restore(&t, &r#ref, into_new_worktree.as_deref(), &paths));
+            let (code, msg) = match res {
+                Ok(d) => {
+                    println!("{}", restore::json(&d));
+                    return ExitCode::from(OK);
+                }
+                Err(restore::Fail::Refused(e)) => (REFUSED, e),
+                Err(restore::Fail::Conflict(f)) => {
+                    (CONFLICT, format!("conflict, fix the markers in: {}", f.join(", ")))
+                }
+                Err(restore::Fail::Error(e)) => (ERROR, e),
+            };
+            eprintln!("monk restore: {msg}");
+            return ExitCode::from(code);
+        }
+        Command::Log { task } => {
+            return match top().and_then(|t| log::log(&t, task.as_deref())) {
+                Ok(rows) => {
+                    rows.iter().for_each(|r| println!("{r}"));
+                    ExitCode::from(OK)
+                }
+                Err(e) => {
+                    eprintln!("monk log: {e}");
+                    ExitCode::from(ERROR)
+                }
+            };
+        }
         Command::Brief => "brief",
-        Command::Log => "log",
     };
     eprintln!("monk {name}: not built yet");
     ExitCode::from(NOT_BUILT)
