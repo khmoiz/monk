@@ -8,7 +8,8 @@ Prerequisites:
 
 - `monk` on your PATH. Build with `cargo install --path .` in the monk repo.
 - gitleaks on your PATH. The hook needs gitleaks. Without it, the hook logs `snap-failed` and snaps nothing.
-- Time limit: the snap stops after 2 seconds by default, and it logs `timeout`. gitleaks on about 2,000 changed files can take over 2 seconds. Set `MONK_HOOK_TIMEOUT_SECS` to a whole number from 1 to 30 (for example `MONK_HOOK_TIMEOUT_SECS=10`) to raise the limit. Any other value gives 2 seconds.
+- Scan folders: a snap copies changed file contents into a scan folder under the temp folder, `monk-<pid>-*`, and removes it when it ends. The hook kills a timed-out snap and removes its scan folder. A snap killed by a signal leaves one behind. The next snap removes those folders whose pid is gone.
+- Time limit: the snap stops after 5 seconds by default, and it logs `timeout`. It also prints one line on stderr, `monk: snap timed out, nothing saved`, and still exits 0 with nothing on stdout. Set `MONK_HOOK_TIMEOUT_SECS` to a whole number from 1 to 120 (for example `MONK_HOOK_TIMEOUT_SECS=30`) to change the limit. Any other value gives 5 seconds.
 - On a timeout, Unix stops the whole snap process group (TERM, then KILL after 100 ms), so a gitleaks child stops too. Windows stops only the snap process: a gitleaks child can keep running there.
 
 ## Hermes
@@ -20,11 +21,11 @@ hooks:
   pre_tool_call:
     - matcher: write_file|patch|terminal
       command: monk hook
-      timeout: 5
+      timeout: 10
 ```
 
 - `matcher` takes the Hermes tool names: `write_file` and `patch` for file writes, `terminal` for shell commands.
-- `timeout` is the host limit. monk stops its own snap at 2 seconds, so 5 is safe.
+- `timeout` is the host limit. monk stops its own snap at 5 seconds, so 10 is safe.
 - Do not set `fail_closed: true`. A hook failure must not block the tool.
 - Hermes sends `cwd` for the folder Hermes started in. monk finds the repo from the target path (or from `workdir`, or from a leading `cd` in the command). So a subagent with another `cwd` still snaps its own worktree.
 
@@ -54,7 +55,7 @@ Claude Code reads hooks from `settings.json`: the user file `~/.claude/settings.
 
 - Write tools: `write_file`, `patch`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`.
 - Shell tools with a risky command: `terminal`, `Bash`. Risky means an output redirect (not `2>&1` or `>/dev/null`), `rm`, `mv`, `cp`, `tee`, `dd`, `truncate`, `shred`, `unlink`, `rsync`, `install`, `ln`, `sed -i`, `perl -i` (any flag with `i`, such as `-pi`), `find ... -delete`, an inline script (`python[0-9.]* -c`, `node` with `-e`, `--eval`, `-p` or `--print`, `ruby -e`), `git commit --amend`, or a git command that can drop work (`checkout`, `restore`, `reset`, `clean`, `switch`, `rebase`, `merge`, `pull`, `stash`, `revert`, `cherry-pick`, `apply`, `am`).
-- `git branch -D` is not risky. monk saves the working tree, not branches, so a deleted branch is not in a snapshot.
+- `git branch -D` is not risky. monk saves the working tree, not branches, so a removed branch is not in a snapshot.
 - A `cd` folder comes from `~` or `~/x` (expanded from HOME). `cd -` and a folder that does not exist fall back to the payload `cwd`.
 - Two hooks that run at once on one state can make two refs for it. This is a known follow-up.
 - Other tools (reads, searches, `ls`, `cargo test`) make no snap.

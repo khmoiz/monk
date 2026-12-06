@@ -7,7 +7,7 @@ use std::process::Command;
 use std::process::Output;
 
 mod common;
-use common::{env, field, Repo, BIN};
+use common::{env, err, field, Repo, BIN};
 
 #[test]
 fn snap_leaves_head_index_and_status_identical() {
@@ -235,6 +235,83 @@ fn the_size_cap_counts_a_symlink_not_its_target() {
     assert!(!out.contains("\"size\""), "{out}");
     let files = r.git(&["ls-tree", "-r", "--name-only", &field(&out, "sha")]);
     assert!(files.contains("link"), "{files}");
+}
+
+/// A fake gitleaks that finds nothing, and answers `version`.
+#[cfg(all(unix, feature = "test-hooks"))]
+fn clean_gitleaks(r: &Repo) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = r.0.join("clean-gitleaks");
+    let script = "#!/bin/sh\nif [ \"$1\" = version ]; then echo 8.30.1; exit 0; fi\n\
+                  while [ $# -gt 0 ]; do [ \"$1\" = -r ] && : > \"$2\"; shift; done\nexit 0\n";
+    fs::write(&fake, script).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fake
+}
+
+/// Git processes a snap starts count in MONK_TEST_GIT_LOG (test-hooks builds only).
+#[cfg(all(unix, feature = "test-hooks"))]
+#[test]
+fn the_staged_check_starts_a_constant_number_of_git_processes() {
+    let r = Repo::new();
+    for i in 0..5000 {
+        r.write(&format!("t{i:04}.txt"), &format!("tracked {i}\n"));
+    }
+    r.git(&["add", "-A"]);
+    r.git(&["commit", "-q", "-m", "many"]);
+    for i in 0..500 {
+        r.write(&format!("t{i:04}.txt"), &format!("changed {i}\n"));
+    }
+    // A staged blob that differs from the working file, so the staged check reads a blob.
+    r.write("t4999.txt", "staged\n");
+    r.git(&["add", "t4999.txt"]);
+    r.write("t4999.txt", "later\n");
+    let fake = clean_gitleaks(&r);
+    let log = r.0.join("git.log");
+    let mut c = r.cmd(BIN, &["snap", "--task", "many"]);
+    c.env("MONK_GITLEAKS", &fake).env("MONK_TEST_GIT_LOG", &log);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    // This build counts its git processes. A build without the counter has no log file and fails here.
+    let n = fs::read_to_string(&log).expect("no git counter in this build").lines().count();
+    assert!(n < 50, "{n} git processes for 5,000 tracked files: the staged check spawns per entry");
+}
+
+/// A GitHub-style token in `package-lock.json` and the same bytes in `leak.js`. Each path is scanned, so
+/// `leak.js` is refused whatever the other path allows.
+#[test]
+fn a_secret_in_an_allowlisted_path_is_still_refused_at_leak_js() {
+    let r = Repo::new();
+    let key = format!("{}{}", "AKIA", "QYLPMN5HHHFPZAM2");
+    r.write("package-lock.json", &format!("{{\"k\":\"{key}\"}}\n"));
+    r.write("leak.js", &format!("const k = \"{key}\";\n"));
+    let o = r.monk(&["snap", "--task", "leak"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("{\"path\":\"leak.js\",\"reason\":\"secret\"}"), "{out}");
+    let files = r.git(&["ls-tree", "-r", "--name-only", &field(&out, "sha")]);
+    assert!(!files.contains("leak.js"), "{files}");
+}
+
+/// A scan folder that a killed snap left behind (its pid is dead) goes when the next snap starts.
+#[cfg(unix)]
+#[test]
+fn a_scan_folder_of_a_dead_snap_is_removed_by_the_next_snap() {
+    let r = Repo::new();
+    // A pid that is gone: a child that has exited and been reaped.
+    let mut child = Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let tmp = r.0.join("tmp");
+    let stale = tmp.join(format!("monk-{dead}-1"));
+    fs::create_dir_all(stale.join("f")).unwrap();
+    fs::write(stale.join("f/secret.txt"), "copied content\n").unwrap();
+    r.write("a.txt", "edit\n");
+    let mut c = r.cmd(BIN, &["snap", "--allow-no-scan", "--task", "sweep"]);
+    c.env("TMPDIR", &tmp);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!stale.exists(), "the dead snap's scan folder is still in TMPDIR");
 }
 
 /// Same-size edit with the old mtime, as when the edit lands in the clock tick of the index write.

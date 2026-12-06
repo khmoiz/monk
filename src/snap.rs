@@ -1,12 +1,55 @@
 //! `monk snap`: save the working tree as a commit under `refs/monk/<task>/<n>`.
 //! HEAD, the branch, the index and the tree do not change.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(feature = "test-hooks")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::git::{git, js, line, rev, run, run_in, sha256_hex, split0, EMPTY_TREE};
+use crate::git::{git as raw_git, js, line, rev, run, run_in, sha256_hex, split0, EMPTY_TREE};
+
+/// A git command started by snap. A test-hooks build appends `git` to `MONK_TEST_GIT_LOG` for each one.
+fn git(dir: &Path) -> Command {
+    #[cfg(feature = "test-hooks")]
+    if let Some(p) = std::env::var_os("MONK_TEST_GIT_LOG") {
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = f.write_all(b"git\n");
+        }
+    }
+    raw_git(dir)
+}
+
+/// Removes scan folders (`monk-<pid>-*`) of snaps that died without their Drop (killed by a signal).
+/// A folder goes only when its pid is gone. Other systems keep the folders.
+#[cfg(unix)]
+fn sweep_stale(root: &Path) {
+    let Ok(rd) = fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) =
+            name.strip_prefix("monk-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == std::process::id() || process_alive(pid) {
+            continue;
+        }
+        let p = e.path();
+        let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
 
 /// Max bytes of new file content in one snapshot.
 pub const CAP: u64 = 20 * 1024 * 1024;
@@ -124,17 +167,36 @@ fn commit_tree(top: &Path, tree: &str, parents: &[&str], msg: &str) -> Result<St
     Ok(String::from_utf8_lossy(&run_in(c, Some(msg.as_bytes()))?).trim().to_string())
 }
 
-/// The bytes that a snapshot would store for a working file: a symlink's target text, or a regular file's
-/// content. None for anything else, or when the file is missing.
-fn working_bytes(p: &Path) -> Option<Vec<u8>> {
-    let m = fs::symlink_metadata(p).ok()?;
-    if m.file_type().is_symlink() {
-        Some(fs::read_link(p).ok()?.to_string_lossy().into_owned().into_bytes())
-    } else if m.is_file() {
-        fs::read(p).ok()
-    } else {
-        None
+/// The contents of many blobs, read by one `git cat-file --batch` process. None for a missing object.
+fn cat_batch(top: &Path, shas: &[&str]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let mut input = String::new();
+    for s in shas {
+        input += s;
+        input.push('\n');
     }
+    let mut c = git(top);
+    c.args(["cat-file", "--batch"]);
+    let out = run_in(c, Some(input.as_bytes()))?;
+    let mut res = Vec::with_capacity(shas.len());
+    let mut pos = 0;
+    for _ in shas {
+        let nl = out[pos..].iter().position(|&b| b == b'\n').ok_or("cat-file: short output")? + pos;
+        let header = String::from_utf8_lossy(&out[pos..nl]).into_owned();
+        pos = nl + 1;
+        let f: Vec<&str> = header.split(' ').collect();
+        if f.len() == 2 && f[1] == "missing" {
+            res.push(None);
+            continue;
+        }
+        if f.len() != 3 {
+            return Err(format!("cat-file: unexpected header {header:?}"));
+        }
+        let size: usize = f[2].parse().map_err(|_| "cat-file: bad size".to_string())?;
+        let data = out.get(pos..pos + size).ok_or("cat-file: short data")?.to_vec();
+        pos += size + 1; // the data, then a newline
+        res.push(Some(data));
+    }
+    Ok(res)
 }
 
 /// The branch name, also during a rebase. Else `detached`.
@@ -200,6 +262,9 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
     if task.is_empty() {
         return Err("the task id is empty".into());
     }
+    // A scan folder left by a killed snap goes when its pid is gone. Then this snap makes its own.
+    #[cfg(unix)]
+    sweep_stale(&std::env::temp_dir());
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let id = format!("monk-{}-{nanos}", std::process::id());
     let tmp = Tmp { index: git_path(top, &format!("{id}.index"))?, dir: std::env::temp_dir().join(id) };
@@ -233,19 +298,35 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
     // Raw bytes. Each regular file is hashed from disk with no filters, so text=auto, eol, ident and
     // filter attributes never change what is stored. Symlinks keep their index entry (the target text).
     let mut sums: Vec<(String, String)> = Vec::new();
+    let mut ids: BTreeMap<String, String> = BTreeMap::new(); // path -> blob id of the working file
     if !safe.is_empty() {
         let safe_set: BTreeSet<&String> = safe.iter().collect();
         let mut info: Vec<u8> = Vec::new();
+        let mut regular: Vec<(String, String)> = Vec::new();
         for ent in split0(&g(&["ls-files", "-s", "-z"], None)?) {
             let Some((meta, path)) = ent.split_once('\t') else { continue };
             let Some(mode) = meta.split(' ').next() else { continue };
             if (mode != "100644" && mode != "100755") || !safe_set.contains(&path.to_string()) {
                 continue;
             }
-            let mut c = git(top);
-            c.args(["hash-object", "-w", "--no-filters"]).arg(top.join(path));
-            let sha = line(c)?;
+            regular.push((mode.to_string(), path.to_string()));
+        }
+        // One hash-object process for all of them: paths on stdin, one blob id back per line.
+        let mut paths_in: Vec<u8> = Vec::new();
+        for (_, path) in &regular {
+            paths_in.extend(top.join(path).to_string_lossy().as_bytes());
+            paths_in.push(b'\n');
+        }
+        let mut hc = git(top);
+        hc.args(["hash-object", "-w", "--no-filters", "--stdin-paths"]);
+        let out = String::from_utf8_lossy(&run_in(hc, Some(&paths_in))?).into_owned();
+        let shas: Vec<&str> = out.lines().collect();
+        if shas.len() != regular.len() {
+            return Err("hash-object did not return one id per file".into());
+        }
+        for ((mode, path), sha) in regular.iter().zip(shas) {
             info.extend(format!("{mode} {sha}\t{path}").bytes().chain([0]));
+            ids.insert(path.clone(), sha.to_string());
         }
         g(&["update-index", "-z", "--index-info"], Some(&info))?;
 
@@ -313,15 +394,25 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
     // working file is written to a folder and scanned. Any finding, or an unsafe name, keeps the index out.
     let mut index_reason: Option<&'static str> = None;
     if staged.is_some() {
-        let mut lc = git(top);
-        lc.env("GIT_INDEX_FILE", tmp.dir.join("index.copy")).args(["ls-files", "-s", "-z"]);
-        let listing = run(lc)?;
         let staged_dir = tmp.dir.join("staged");
-        let mut differ: Vec<String> = Vec::new();
-        for ent in split0(&listing) {
-            let Some((meta, path)) = ent.split_once('\t') else { continue };
-            let f: Vec<&str> = meta.split(' ').collect();
-            if f.len() != 3 || f[2] != "0" || !matches!(f[0], "100644" | "100755" | "120000") {
+        // Only the entries that differ from HEAD (or the empty tree with no HEAD). HEAD content is in history
+        // already. One diff-index process lists them, and one cat-file --batch process reads their blobs.
+        let mut dc = git(top);
+        dc.env("GIT_INDEX_FILE", tmp.dir.join("index.copy")).args([
+            "diff-index",
+            "--cached",
+            "-z",
+            "--no-renames",
+            base,
+        ]);
+        let listing = run(dc)?;
+        let parts = split0(&listing);
+        let mut want: Vec<(String, String)> = Vec::new(); // (path, blob id)
+        let mut it = parts.iter();
+        while let (Some(meta), Some(path)) = (it.next(), it.next()) {
+            // Format: `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
+            let f: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            if f.len() != 5 || !matches!(f[1], "100644" | "100755" | "120000") {
                 continue;
             }
             let unsafe_name = path.chars().any(char::is_control)
@@ -332,18 +423,25 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
                 index_reason = Some("unsafe name");
                 continue;
             }
-            let mut bc = git(top);
-            bc.args(["cat-file", "blob", f[1]]);
-            let blob = run(bc)?;
-            if working_bytes(&top.join(path)).as_deref() == Some(blob.as_slice()) {
+            // Same bytes as the working file: that file is already in the scan.
+            if ids.get(path).map(String::as_str) == Some(f[3]) {
                 continue;
             }
-            let dst = staged_dir.join(path);
-            if let Some(d) = dst.parent() {
-                fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            want.push((path.clone(), f[3].to_string()));
+        }
+        let mut differ: Vec<String> = Vec::new();
+        if !want.is_empty() {
+            let shas: Vec<&str> = want.iter().map(|(_, s)| s.as_str()).collect();
+            let blobs = cat_batch(top, &shas)?;
+            for ((path, _), blob) in want.iter().zip(blobs) {
+                let blob = blob.ok_or_else(|| format!("staged blob missing for {path:?}. No snapshot made"))?;
+                let dst = staged_dir.join(path);
+                if let Some(d) = dst.parent() {
+                    fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                }
+                fs::write(&dst, &blob).map_err(|e| e.to_string())?;
+                differ.push(path.clone());
             }
-            fs::write(&dst, &blob).map_err(|e| e.to_string())?;
-            differ.push(path.to_string());
         }
         if !differ.is_empty() {
             match scan(&staged_dir, &tmp.dir)? {
