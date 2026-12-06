@@ -8,7 +8,8 @@ Prerequisites:
 
 - `monk` on your PATH. Build with `cargo install --path .` in the monk repo.
 - gitleaks on your PATH. The hook needs gitleaks. Without it, the hook logs `snap-failed` and snaps nothing.
-- Time limit: the snap stops after 2 seconds by default, and it logs `timeout`. gitleaks on about 2,000 changed files can take over 2 seconds. Set `MONK_HOOK_TIMEOUT_SECS` to a whole number from 1 to 30 (for example `MONK_HOOK_TIMEOUT_SECS=10`) to raise the limit. Any other value gives 2 seconds.
+- Time limit: the snap stops after 5 seconds by default, and it logs `timeout`. It also prints one line on stderr, `monk: snap timed out, nothing saved`, and still exits 0 with nothing on stdout. Set `MONK_HOOK_TIMEOUT_SECS` to a whole number from 1 to 120 (for example `MONK_HOOK_TIMEOUT_SECS=30`) to change the limit. Any other value gives 5 seconds.
+- Clean-blob cache: after a clean scan, monk records each blob id it scanned in `<git-common-dir>/monk/scanned`. A later snap scans only the blobs that are not in that file, so a large change that is already scanned costs little. A blob with a finding is never recorded. The file starts with a fingerprint (the `gitleaks version` output and the sha256 of `.gitleaks.toml`, or `none`). A new fingerprint starts a new cache. When the file passes 200,000 ids, monk keeps the newest 100,000.
 - On a timeout, Unix stops the whole snap process group (TERM, then KILL after 100 ms), so a gitleaks child stops too. Windows stops only the snap process: a gitleaks child can keep running there.
 
 ## Hermes
@@ -20,11 +21,11 @@ hooks:
   pre_tool_call:
     - matcher: write_file|patch|terminal
       command: monk hook
-      timeout: 5
+      timeout: 10
 ```
 
 - `matcher` takes the Hermes tool names: `write_file` and `patch` for file writes, `terminal` for shell commands.
-- `timeout` is the host limit. monk stops its own snap at 2 seconds, so 5 is safe.
+- `timeout` is the host limit. monk stops its own snap at 5 seconds, so 10 is safe.
 - Do not set `fail_closed: true`. A hook failure must not block the tool.
 - Hermes sends `cwd` for the folder Hermes started in. monk finds the repo from the target path (or from `workdir`, or from a leading `cd` in the command). So a subagent with another `cwd` still snaps its own worktree.
 

@@ -237,6 +237,64 @@ fn the_size_cap_counts_a_symlink_not_its_target() {
     assert!(files.contains("link"), "{files}");
 }
 
+/// A fake gitleaks that finds nothing, and answers `version`. The scan count comes from MONK_TEST_SCAN_LOG.
+#[cfg(all(unix, feature = "test-hooks"))]
+fn clean_gitleaks(r: &Repo) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = r.0.join("clean-gitleaks");
+    let script = "#!/bin/sh\nif [ \"$1\" = version ]; then echo 8.30.1; exit 0; fi\n\
+                  while [ $# -gt 0 ]; do [ \"$1\" = -r ] && : > \"$2\"; shift; done\nexit 0\n";
+    fs::write(&fake, script).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fake
+}
+
+/// A snap with the fake gitleaks. Returns the JSON output.
+#[cfg(all(unix, feature = "test-hooks"))]
+fn snap_scanning(r: &Repo, fake: &Path, log: &Path, task: &str) -> String {
+    let mut c = r.cmd(BIN, &["snap", "--task", task]);
+    c.env("MONK_GITLEAKS", fake).env("MONK_TEST_SCAN_LOG", log);
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// 500 changed files. The first snap scans all 500. After one edit, the second snap scans only that blob.
+#[cfg(all(unix, feature = "test-hooks"))]
+#[test]
+fn a_second_snap_scans_only_the_changed_blob() {
+    let r = Repo::new();
+    for i in 0..500 {
+        r.write(&format!("f{i:03}.txt"), &format!("content {i}\n"));
+    }
+    let fake = clean_gitleaks(&r);
+    let log = r.0.join("scan.log");
+    let first = snap_scanning(&r, &fake, &log, "big");
+    assert_eq!(field(&first, "ref"), "refs/monk/big/1");
+    r.write("f007.txt", "edited\n");
+    let second = snap_scanning(&r, &fake, &log, "big");
+    assert_eq!(field(&second, "ref"), "refs/monk/big/2");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "scanned=500\nscanned=1\n");
+}
+
+/// A changed `.gitleaks.toml` starts a new cache: the same blobs are scanned again.
+#[cfg(all(unix, feature = "test-hooks"))]
+#[test]
+fn a_changed_gitleaks_config_clears_the_cache() {
+    let r = Repo::new();
+    let fake = clean_gitleaks(&r);
+    let log = r.0.join("scan.log");
+    r.write("a.txt", "edit one\n");
+    snap_scanning(&r, &fake, &log, "cfg");
+    snap_scanning(&r, &fake, &log, "cfg"); // no change: the cached blob is not scanned again
+                                           // Excluded from git, so the config file is not part of any snapshot.
+    let mut ex = fs::OpenOptions::new().append(true).open(r.dir().join(".git/info/exclude")).unwrap();
+    std::io::Write::write_all(&mut ex, b".gitleaks.toml\n").unwrap();
+    fs::write(r.dir().join(".gitleaks.toml"), "[allowlist]\n").unwrap();
+    snap_scanning(&r, &fake, &log, "cfg");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "scanned=1\nscanned=0\nscanned=1\n");
+}
+
 /// Same-size edit with the old mtime, as when the edit lands in the clock tick of the index write.
 /// `core.trustctime=false` stands in for the same ctime tick, so the test is exact on each system.
 fn same_size_edit(r: &Repo, i: usize) {

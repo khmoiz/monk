@@ -235,7 +235,7 @@ fn a_hook_that_cannot_snap_exits_zero_and_logs_one_line() {
 
 #[cfg(all(unix, feature = "test-hooks"))] // The fake gitleaks is a shell script. Only test-hooks builds read MONK_GITLEAKS.
 #[test]
-fn a_snap_over_two_seconds_is_stopped_and_logged() {
+fn a_snap_over_the_limit_is_stopped_and_logged() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::Instant;
@@ -259,6 +259,8 @@ fn a_snap_over_two_seconds_is_stopped_and_logged() {
     );
     assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     assert_quiet(&o);
+    // The one stderr line a user sees on a timeout. The exit code is still 0.
+    assert!(err(&o).contains("monk: snap timed out, nothing saved"), "{}", err(&o));
     let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
     assert!(log.contains("error=timeout"), "{log}");
     assert_eq!(refs(&r), 0, "no ref from the stopped snap");

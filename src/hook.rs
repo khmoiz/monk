@@ -24,8 +24,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-/// Default time limit for the snap (issue #13, item 4). `MONK_HOOK_TIMEOUT_SECS` can raise it up to 30.
-const LIMIT_SECS: u64 = 2;
+/// Default time limit for the snap. `MONK_HOOK_TIMEOUT_SECS` can set it from 1 to 120 (issue #21).
+const LIMIT_SECS: u64 = 5;
+/// The largest limit that `MONK_HOOK_TIMEOUT_SECS` can set.
+const LIMIT_CAP: u64 = 120;
 /// Stdin cap. A larger payload is read up to the cap, then fails as bad JSON.
 const MAX_INPUT: u64 = 64 * 1024 * 1024;
 const WRITE_TOOLS: &[&str] = &["write_file", "patch", "Write", "Edit", "MultiEdit", "NotebookEdit"];
@@ -49,13 +51,13 @@ const GIT_RISKY: &[&str] = &[
     "am",
 ];
 
-/// The snap time limit: `MONK_HOOK_TIMEOUT_SECS` when it is a whole number from 1 to 30, else 2 s.
+/// The snap time limit: `MONK_HOOK_TIMEOUT_SECS` when it is a whole number from 1 to 120, else 5 s.
 fn limit() -> Duration {
     Duration::from_secs(parse_limit(std::env::var("MONK_HOOK_TIMEOUT_SECS").ok().as_deref()))
 }
 
 fn parse_limit(v: Option<&str>) -> u64 {
-    v.and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| (1..=30).contains(n)).unwrap_or(LIMIT_SECS)
+    v.and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| (1..=LIMIT_CAP).contains(n)).unwrap_or(LIMIT_SECS)
 }
 
 /// A failure: the tool, the event and an error kind. Only these go to the log.
@@ -247,17 +249,25 @@ pub fn risky(cmd: &str) -> bool {
     false
 }
 
-/// An interpreter that runs code from its arguments: `python[0-9.]* -c`, `node` with `-e`, `--eval`,
-/// `-p` or `--print`, and `ruby -e`.
+/// An interpreter that runs code from its arguments. A short flag may be joined with others, so `-Sc`,
+/// `-pe` and `-ne` count. Python: `-c`. Node: `-e` or `-p`, or `--eval` and `--print`. Ruby: `-e`.
 fn inline_script(base: &str, args: &[&str]) -> bool {
     if base.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')) {
-        return args.contains(&"-c");
+        return args.iter().any(|a| short_flag(a, "c"));
     }
     match base {
-        "node" => args.iter().any(|a| matches!(*a, "-e" | "--eval" | "-p" | "--print")),
-        "ruby" => args.contains(&"-e"),
+        "node" => args.iter().any(|a| matches!(*a, "--eval" | "--print") || short_flag(a, "ep")),
+        "ruby" => args.iter().any(|a| short_flag(a, "e")),
         _ => false,
     }
+}
+
+/// True when `arg` is a short-flag cluster (`-c`, `-Sc`) that holds one of `letters`. A long flag is not one.
+fn short_flag(arg: &str, letters: &str) -> bool {
+    let Some(cluster) = arg.strip_prefix('-') else { return false };
+    !cluster.is_empty()
+        && cluster.chars().all(|c| c.is_ascii_alphabetic())
+        && cluster.chars().any(|c| letters.contains(c))
 }
 
 fn redirect(cmd: &str) -> bool {
@@ -322,6 +332,10 @@ fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
 /// One log line: time, tool, event, kind. The file is `<git-common-dir>/monk/hook.log`. With no repo,
 /// the line goes to stderr, which the host does not read as a decision.
 fn report(f: &Fail, repo: Option<&Path>) {
+    // A timeout also prints one line on stderr, which the host shows to the user. Exit stays 0.
+    if f.kind == "timeout" {
+        eprintln!("monk: snap timed out, nothing saved");
+    }
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let line = format!("{secs} tool={} event={} error={}", clean(&f.tool), clean(&f.event), f.kind);
     let dir = repo.and_then(|top| git_out(top, &["rev-parse", "--git-common-dir"]).map(|c| top.join(c).join("monk")));
@@ -347,14 +361,32 @@ fn clean(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_limit, LIMIT_SECS};
+    use super::{parse_limit, risky, LIMIT_SECS};
 
     #[test]
-    fn timeout_variable_takes_a_whole_number_from_1_to_30() {
+    fn joined_inline_flags_are_risky() {
+        for cmd in [
+            "node -pe 'require(\"fs\").writeFileSync(\"a\",\"b\")'",
+            "node -e 'x'",
+            "python3 -Sc 'open(\"a\",\"w\")'",
+            "python3 -c 'x'",
+            "/usr/bin/python3.12 -c 'x'",
+            "ruby -ne 'print'",
+        ] {
+            assert!(risky(cmd), "{cmd}");
+        }
+        for cmd in ["node script.js", "python3 -m pytest", "ruby script.rb", "node --inspect app.js"] {
+            assert!(!risky(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn timeout_variable_takes_a_whole_number_from_1_to_120() {
         assert_eq!(parse_limit(None), LIMIT_SECS);
+        assert_eq!(LIMIT_SECS, 5);
         assert_eq!(parse_limit(Some("1")), 1);
-        assert_eq!(parse_limit(Some(" 30 ")), 30);
-        for bad in ["0", "31", "-3", "2.5", "abc", ""] {
+        assert_eq!(parse_limit(Some(" 120 ")), 120);
+        for bad in ["0", "121", "-3", "2.5", "abc", ""] {
             assert_eq!(parse_limit(Some(bad)), LIMIT_SECS, "{bad:?}");
         }
     }
