@@ -13,3 +13,7 @@ exclude = [".github/", "docs/"]
 
 [dependencies]
 clap = { version = "=4.6.10", features = ["derive"] }
+
+[features]
+# Test-only: lets MONK_GITLEAKS name another gitleaks. Never on in a release build.
+test-hooks = []

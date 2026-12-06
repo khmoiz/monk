@@ -52,7 +52,7 @@ impl Drop for Tmp {
     }
 }
 
-fn git_path(top: &Path, name: &str) -> Result<PathBuf, String> {
+pub fn git_path(top: &Path, name: &str) -> Result<PathBuf, String> {
     let mut c = git(top);
     c.args(["rev-parse", "--git-path", name]);
     Ok(top.join(line(c)?))
@@ -92,9 +92,13 @@ fn default_task(top: &Path) -> String {
     "detached".into()
 }
 
-/// The gitleaks program. `MONK_GITLEAKS` can name another path (tests use it).
+/// The gitleaks program. Only a `test-hooks` build reads `MONK_GITLEAKS`, so a release build always runs `gitleaks`.
 fn gitleaks() -> Command {
-    Command::new(std::env::var_os("MONK_GITLEAKS").unwrap_or_else(|| "gitleaks".into()))
+    #[cfg(feature = "test-hooks")]
+    if let Some(p) = std::env::var_os("MONK_GITLEAKS") {
+        return Command::new(p);
+    }
+    Command::new("gitleaks")
 }
 
 /// Files with a gitleaks finding, relative to `dir`. None when gitleaks is not installed.
@@ -139,10 +143,8 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
     let tmp = Tmp { index: git_path(top, &format!("{id}.index"))?, dir: std::env::temp_dir().join(id) };
     let files_dir = tmp.dir.join("f");
     fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
-    let real = git_path(top, "index")?;
-    if real.exists() {
-        fs::copy(&real, &tmp.index).map_err(|e| format!("cannot copy the index: {e}"))?;
-    }
+    // The temporary index starts empty, so `git add -A` hashes every file. A copy of the real index
+    // would carry its stat cache, and git would miss a same-size edit with an unchanged mtime.
     let g = |args: &[&str], input: Option<&[u8]>| {
         let mut c = git(top);
         c.env("GIT_INDEX_FILE", &tmp.index).args(args);
@@ -164,7 +166,7 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
         let list: Vec<u8> = safe.iter().flat_map(|f| f.bytes().chain([0])).collect();
         g(&["checkout-index", "-z", "--stdin", &prefix], Some(&list))?;
         let mut sized: Vec<(u64, &String)> =
-            safe.iter().map(|f| (fs::metadata(files_dir.join(f)).map(|m| m.len()).unwrap_or(0), f)).collect();
+            safe.iter().map(|f| (fs::symlink_metadata(files_dir.join(f)).map(|m| m.len()).unwrap_or(0), f)).collect();
         sized.sort();
         let mut total = 0;
         for (len, f) in sized {

@@ -48,7 +48,10 @@ jobs:
           MONK_REQUIRE_GITLEAKS: '1'
         run: |
           gitleaks version
-          cargo test --locked -- --nocapture
+          cargo test --locked --features test-hooks -- --nocapture
+      # A release build has no test-hooks feature, so it must ignore MONK_GITLEAKS.
+      - name: release build ignores MONK_GITLEAKS
+        run: cargo test --locked --release --test snap
 
   cargo-deny:
     runs-on: ubuntu-latest

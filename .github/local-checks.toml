@@ -22,7 +22,7 @@ stage = "pre-push"
 
 [[checks]]
 name = "test"
-run = ["mise", "exec", "--", "cargo", "test", "--locked"]
+run = ["mise", "exec", "--", "cargo", "test", "--locked", "--features", "test-hooks"]
 paths = ["*.rs", "Cargo.*"]
 stage = "pre-push"
 

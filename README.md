@@ -10,7 +10,7 @@ Rules:
 - Git and the ledger are the truth.
 - Nothing sensitive in the repo. No keys, tokens, emails or personal paths.
 
-Status: `snap` works. `restore`, `brief` and `log` are not built yet. They exit with code 3.
+Status: `snap`, `restore` and `log` work. `brief` is not built yet. It exits with code 3.
 
 ## snap
 
@@ -26,7 +26,7 @@ What it does:
 - It scans the new file content with `gitleaks dir`. It leaves out each file with a finding and names it.
 - It leaves out each file whose name has a control character, for example a newline. The reason is `unsafe name`.
 - It stops with no ref when a gitleaks finding matches no file.
-- It leaves out the largest files when the new content is over 20 MB, and names them.
+- It leaves out the largest files when the new content is over 20 MB, and names them. A symlink counts as its own size, not the size of its target.
 - It prints JSON: `{ref, sha, files, skipped, git_state}`. Use `--plain` for text.
 
 What it does not do:
@@ -37,16 +37,49 @@ What it does not do:
 - A default `git push` does not send `refs/monk/*`.
 - The task id is the `--task` value, else the branch name. Other bytes than `A-Z a-z 0-9 _ -` become `%XX` in the ref name.
 
+## restore
+
+`monk restore <ref> [--into-new-worktree <dir>] [-- <path>...]` applies a snapshot onto the current HEAD.
+
+What it does:
+
+- It applies the diff from the snapshot parent to the snapshot with `git apply --3way`. It works like `git stash apply`.
+- It leaves the restored changes unstaged.
+- With paths after `--`, it restores only those paths.
+- With `--into-new-worktree <dir>`, it makes a new worktree at HEAD (detached) and restores there.
+- It writes all files or none. On a conflict, it writes conflict markers only into the files that conflict and names them. It writes no other file. The exit code is 5.
+- It prints JSON: `{sha, dir, files}`.
+
+What it does not do:
+
+- It restores only a ref under `refs/monk/`. A branch, a tag or a raw sha gives exit code 4.
+- It does not overwrite an ignored file on disk that differs from the snapshot. It names the file and exits with code 4.
+- It does not restore into a dirty tree. It names the dirty files and exits with code 4. Untracked files count as dirty.
+- It does not run when `index.lock` exists. It names the lock, does not remove it, and exits with code 4.
+- It does not overwrite newer work without a conflict marker.
+- It does not restore the index of the snapshot time or move HEAD.
+
+## log
+
+`monk log [--task <task>]` prints one JSON line for each snapshot: `{ref, n, sha, task, event, session, next, git_state, skipped}`.
+
+- It reads `git for-each-ref refs/monk` and the trailers. A missing trailer is `null`.
+- It sorts by task, then by `<n>` as a number. It never sorts by time, because a clock can be wrong.
+
+No subcommand uses the network. A remote that cannot be reached does not stop `snap`, `restore` or `log`.
+
 ## Exit codes
 
 monk writes results to stdout. It writes each error message to stderr.
 
 | Code | Meaning |
 |------|---------|
-| 0 | Success. `snap` printed its result. `--help` and `--version` also exit 0. |
-| 1 | `snap` failed. monk saved nothing and made no ref. The reason is on stderr. |
+| 0 | Success. The command printed its result. `--help` and `--version` also exit 0. |
+| 1 | The command failed. The reason is on stderr. A failed `snap` saved nothing and made no ref. |
 | 2 | Usage error from the argument parser, for example an unknown flag. |
-| 3 | The subcommand is not built yet (`restore`, `brief`, `log`). |
+| 3 | The subcommand is not built yet (`brief`). |
+| 4 | `restore` refused and changed nothing: the tree is dirty, or `index.lock` exists. |
+| 5 | `restore` stopped on a conflict. The files with conflict markers are on stderr. |
 | 101 | A bug in monk (a Rust panic). Please file an issue. |
 
 Other codes do not come from monk. These codes are stable.
@@ -58,4 +91,6 @@ Other codes do not come from monk. These codes are stable.
 
 ## Local checks
 
-Run `mise install`, then `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` and `cargo deny check`.
+Run `mise install`, then `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --features test-hooks` and `cargo deny check`.
+
+The `test-hooks` feature is for tests only. It lets `MONK_GITLEAKS` name another gitleaks program. A release build does not read `MONK_GITLEAKS`.
