@@ -328,7 +328,7 @@ fn the_timeout_variable_sets_the_limit() {
     let o = hook_env(&r, &json, &[("MONK_GITLEAKS", fake.to_str().unwrap()), ("MONK_HOOK_TIMEOUT_SECS", "1")]);
     let took = start.elapsed();
     assert_quiet(&o);
-    assert!(took.as_millis() < 2500, "took {took:?}");
+    assert!(took.as_millis() < 1800, "took {took:?}");
     let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
     assert!(log.contains("error=timeout"), "{log}");
 }
