@@ -4,6 +4,40 @@ use std::path::{Path, PathBuf};
 use crate::git::{git, js, line, rev, run, run_in, sha256_file, split0, EMPTY_TREE};
 use crate::snap::{changed_paths, git_path};
 
+/// Escapes control and bidi characters as text, so a path or a git line cannot change the terminal.
+pub fn escape_controls(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        let bidi =
+            matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        match c {
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            _ if c.is_control() || bidi => {
+                let n = c as u32;
+                if n < 0x100 {
+                    o.push_str(&format!("\\x{n:02x}"));
+                } else {
+                    o.push_str(&format!("\\u{{{n:x}}}"));
+                }
+            }
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+/// One item in a message: escaped, then capped at 200 characters with `…` when cut.
+pub fn show(s: &str) -> String {
+    const MAX: usize = 200;
+    let e = escape_controls(s);
+    if e.chars().count() > MAX {
+        format!("{}…", e.chars().take(MAX).collect::<String>())
+    } else {
+        e
+    }
+}
+
 pub enum Fail {
     /// monk did nothing: a lock file or a dirty tree.
     Refused(String),
@@ -56,8 +90,8 @@ impl Mismatch {
     pub fn message(&self) -> String {
         format!(
             "written bytes differ from the snapshot sha256 for: {}. Written files: {}. They stay in the tree as changes. Run git checkout -- <paths>, then run monk restore again",
-            self.bad.join(", "),
-            self.written.join(", ")
+            self.bad.iter().map(|f| show(f)).collect::<Vec<_>>().join(", "),
+            self.written.iter().map(|f| show(f)).collect::<Vec<_>>().join(", ")
         )
     }
 }
@@ -202,7 +236,9 @@ fn index_skip_reason(top: &Path, sha: &str) -> Result<Option<String>, String> {
 fn restore_index(top: &Path, sha: &str, paths: &[String]) -> Result<Done, Fail> {
     let Some(idx) = rev(top, &format!("{sha}^2")) else {
         let msg = match index_skip_reason(top, sha)? {
-            Some(why) => format!("{sha} has no staged state. index: skipped, reason: {why}. Nothing to restore"),
+            Some(why) => {
+                format!("{sha} has no staged state. index: skipped, reason: {}. Nothing to restore", show(&why))
+            }
             None => format!("{sha} has no staged state (no second parent). Nothing to restore"),
         };
         return Err(Fail::Refused(msg));
@@ -274,7 +310,7 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
     if lock.exists() {
         return Err(Fail::Refused(format!(
             "{} exists. A git process runs or was killed. Remove it yourself",
-            lock.display()
+            show(&lock.display().to_string())
         )));
     }
     // Only a ref under refs/monk/ is a snapshot. A branch, tag or raw sha would apply any commit.
@@ -283,22 +319,36 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
     let full = line(c).unwrap_or_default();
     if !full.starts_with("refs/monk/") {
         if r.starts_with("refs/monk/") {
-            return Err(Fail::Error(format!("no snapshot named {r:?}")));
+            return Err(Fail::Error(format!("no snapshot named {}", show(r))));
         }
-        return Err(Fail::Refused(format!("{r:?} is not a ref under refs/monk/. Give a snapshot ref from monk log")));
+        return Err(Fail::Refused(format!(
+            "{} is not a ref under refs/monk/. Give a snapshot ref from monk log",
+            show(r)
+        )));
     }
-    let sha = rev(top, &full).ok_or_else(|| format!("no snapshot named {r:?}"))?;
-    // A path that names no file in the snapshot, or in its parent (a deleted file), is an error.
+    let sha = rev(top, &full).ok_or_else(|| format!("no snapshot named {}", show(r)))?;
+    // All or nothing: every path must match a file in the snapshot, or in its parent (a deleted file).
+    // Checked here, before any write. Any miss exits 1 and names every unmatched path.
     if !paths.is_empty() {
         let base = rev(top, &format!("{sha}^1")).unwrap_or_else(|| EMPTY_TREE.into());
-        let mut found = false;
-        for tree in [sha.as_str(), base.as_str()] {
-            let mut c = git(top);
-            c.args(["ls-tree", "-r", "-z", "--name-only", tree, "--"]).args(paths);
-            found |= !run(c)?.is_empty();
+        let mut unmatched = Vec::new();
+        for p in paths {
+            let mut found = false;
+            for tree in [sha.as_str(), base.as_str()] {
+                let mut c = git(top);
+                c.args(["ls-tree", "-r", "-z", "--name-only", tree, "--", p]);
+                found |= !run(c)?.is_empty();
+            }
+            if !found {
+                unmatched.push(show(p));
+            }
         }
-        if !found {
-            return Err(Fail::Error(format!("no file in {r} matches: {}. Nothing was restored", paths.join(", "))));
+        if !unmatched.is_empty() {
+            return Err(Fail::Error(format!(
+                "no file in {} matches: {}. Nothing was restored",
+                show(r),
+                unmatched.join(", ")
+            )));
         }
     }
     if index {
@@ -323,7 +373,7 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
             if !dirty.is_empty() {
                 return Err(Fail::Refused(format!(
                     "the tree is dirty: {}. Commit the work, or give --into-new-worktree <dir>",
-                    dirty.join(", ")
+                    dirty.iter().map(|f| show(f)).collect::<Vec<_>>().join(", ")
                 )));
             }
             top.to_path_buf()
@@ -352,7 +402,7 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
         if !clash.is_empty() {
             return Err(Fail::Refused(format!(
                 "ignored files on disk differ from the snapshot: {}. Move them, then restore",
-                clash.join(", ")
+                clash.iter().map(|f| show(f)).collect::<Vec<_>>().join(", ")
             )));
         }
         let patch = |only: &[String]| {

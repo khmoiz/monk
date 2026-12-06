@@ -593,7 +593,8 @@ fn a_conflict_message_is_one_line_and_verbose_shows_git() {
     let o = r.monk(&["restore", &rf]);
     assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
     assert_eq!(err(&o).trim_end().lines().count(), 1, "one line: {}", err(&o));
-    // A second repo: the first run left conflict markers, so the tree is dirty there.
+    // Verbose needs a fresh repo. The first run left conflict markers, and a dirty tree refuses
+    // the restore before any conflict can happen.
     let v_repo = Repo::new();
     let rf = snapped(&v_repo);
     v_repo.write("a.txt", "newer commit\n");
@@ -601,4 +602,43 @@ fn a_conflict_message_is_one_line_and_verbose_shows_git() {
     let v = v_repo.monk(&["restore", &rf, "--verbose"]);
     assert_eq!(v.status.code(), Some(CONFLICT), "{}", err(&v));
     assert!(err(&v).lines().count() > 1, "git output with --verbose: {}", err(&v));
+}
+
+/// All or nothing: one unmatched path in a mix exits 1, names it, and writes no file.
+#[test]
+fn a_mixed_path_list_with_a_miss_exits_1_and_writes_nothing() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let o = r.monk(&["restore", &rf, "--", "a.txt", "nope.txt"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("nope.txt") && !err(&o).contains("a.txt matches"), "{}", err(&o));
+    assert_eq!(fs::read_to_string(r.dir().join("a.txt")).unwrap(), "one\n", "a.txt unchanged");
+    assert!(!r.dir().join("new.txt").exists(), "nothing written");
+}
+
+/// A path with ESC, an OSC 52 clipboard sequence and a newline prints as escapes, one line.
+#[test]
+fn a_hostile_path_prints_no_control_byte() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let hostile = "nope\u{1b}]52;c;ZXZpbA==\u{7}\nfake.txt";
+    let o = r.monk(&["restore", &rf, "--", hostile]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    let e = err(&o);
+    assert!(!e.chars().any(|c| c.is_control() && c != '\n'), "raw control byte: {e:?}");
+    assert_eq!(e.trim_end().lines().count(), 1, "one line: {e:?}");
+    assert!(e.contains("\\x1b") && e.contains("\\x07") && e.contains("\\n"), "{e}");
+}
+
+/// A 3000-character path is capped in the message.
+#[test]
+fn a_long_path_is_capped_in_the_message() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let long = "x".repeat(3000);
+    let o = r.monk(&["restore", &rf, "--", &long]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    let e = err(&o);
+    assert!(e.contains('…') && !e.contains(&"x".repeat(201)), "capped: {}", e.len());
+    assert!(e.len() < 400, "short message: {}", e.len());
 }

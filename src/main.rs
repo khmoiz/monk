@@ -123,10 +123,13 @@ fn main() -> ExitCode {
                 }
                 Err(restore::Fail::Refused(e)) => (REFUSED, e),
                 Err(restore::Fail::Conflict(f, detail)) => {
-                    if verbose && !detail.is_empty() {
-                        eprintln!("git: {detail}");
+                    if verbose {
+                        for line in detail.lines() {
+                            eprintln!("git: {}", restore::show(line));
+                        }
                     }
-                    (CONFLICT, format!("conflict, fix the markers in: {}", f.join(", ")))
+                    let names: Vec<String> = f.iter().map(|x| restore::show(x)).collect();
+                    (CONFLICT, format!("conflict, fix the markers in: {}", names.join(", ")))
                 }
                 Err(restore::Fail::Mismatch(m)) => {
                     println!("{}", m.json());
@@ -134,7 +137,7 @@ fn main() -> ExitCode {
                 }
                 Err(restore::Fail::Error(e)) => (ERROR, e),
             };
-            eprintln!("monk restore: {msg}");
+            eprintln!("monk restore: {}", restore::escape_controls(&msg));
             return ExitCode::from(code);
         }
         Command::Log { task } => {
