@@ -1,0 +1,60 @@
+# Severity levels read by scripts/triage.py (tomllib). Keep plain tables only.
+# Each changed file takes the highest level whose paths match it; unmatched files take `default`.
+# A PR into a `release_base` glob (release/*) takes the top level.
+# `models` maps every role in `reviewers` to one model.
+default = "S2"
+release_base = "release/*"
+
+# Areas for the PR view table: first matching regex wins, the last one catches the rest.
+[areas]
+"CI and automation" = '^\.github/workflows/'
+"Repo settings" = '^\.github/'
+"Toolchain and deps" = '(^|/)(Cargo\.(toml|lock)|deny\.toml|mise\.toml|rust-toolchain\.toml|pyproject\.toml)$'
+"Product code" = '^src/'
+"Tests" = '^tests/|_test\.|/tests/'
+"Docs" = '\.md$|^docs/'
+"Other" = '.'
+
+# Optional. A PR with at most max_lines changed lines (additions + deletions) takes only these
+# reviewers and models instead of the path level's. The level still sets the QA steps.
+# A PR that changes review-rules.toml or triage.py is never small.
+[small_diff]
+max_lines = 10
+reviewers = ["security", "alignment"]
+models = { security = "opus", alignment = "haiku" }
+
+[levels.S0]
+name = "docs"
+paths = ["**/*.md", "docs/**"]
+reviewers = ["alignment"]
+qa = ["ste-lint", "links"]
+models = { alignment = "haiku" }
+
+[levels.S1]
+name = "tooling"
+paths = ["tests/**", "scripts/**", ".github/**"]
+reviewers = ["software dev", "alignment"]
+qa = ["unit tests"]
+models = { "software dev" = "opus", alignment = "haiku" }
+
+[levels.S2]
+name = "screen"
+paths = ["src/ui.rs", "src/theme.rs", "src/banner.rs"]
+reviewers = ["UI/UX", "software dev", "alignment"]
+qa = ["render tests 80x24 and 130x40", "golden", "tmux capture"]
+models = { "UI/UX" = "haiku", "software dev" = "opus", alignment = "haiku" }
+
+[levels.S3]
+name = "data"
+paths = ["src/data.rs", "src/check.rs", "src/plain.rs"]
+reviewers = ["UI/UX", "software dev", "alignment", "AI dev", "security"]
+qa = ["hostile-input tests", "mutation check"]
+models = { "UI/UX" = "haiku", "software dev" = "opus", alignment = "haiku", "AI dev" = "haiku", security = "opus" }
+
+[levels.S4]
+name = "exec"
+# Workflows are S4 by path: a path cannot show whether a job has write permission.
+paths = ["src/actions.rs", ".github/workflows/**", ".github/review-rules.toml", "scripts/triage.py", "scripts/pr_report.py", "Cargo.toml"]
+reviewers = ["UI/UX", "software dev", "alignment", "AI dev", "security"]
+qa = ["hostile-input tests", "mutation check", "live run with harmless commands"]
+models = { "UI/UX" = "haiku", "software dev" = "opus", alignment = "haiku", "AI dev" = "haiku", security = "opus" }

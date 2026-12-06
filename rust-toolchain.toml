@@ -1,0 +1,4 @@
+# Copy to rust-toolchain.toml. Pinned to the stable release; bump by a reviewed PR.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

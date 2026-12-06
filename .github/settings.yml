@@ -1,0 +1,43 @@
+# Read by the Settings app (repository-settings/app).
+# Install the app on the repo. Changes apply when this file lands on the default branch.
+repository:
+  # Security. Keep every switch enabled.
+  # Secret scanning and push protection stop leaked keys before they reach the remote.
+  # Dependabot security updates open a PR for each vulnerable dependency.
+  # Code scanning needs GitHub Advanced Security on private repos.
+  security_and_analysis:
+    secret_scanning:
+      status: enabled
+    secret_scanning_push_protection:
+      status: enabled
+    dependabot_security_updates:
+      status: enabled
+
+branches:
+  - name: main
+    protection:
+      # PR required: no direct push to main.
+      # Approvals stay at 0 for a single maintainer (an author cannot approve their own PR).
+      # Raise to 1 when a second maintainer reviews.
+      required_pull_request_reviews:
+        required_approving_review_count: 0
+        dismiss_stale_reviews: true
+      # Check names are "<caller job id> / <job id in the reusable workflow>", as GitHub reports them.
+      # Add the repo's own build check here too, e.g. "build / build".
+      # An empty list means no check blocks the merge.
+      required_status_checks:
+        strict: true
+        contexts:
+          - "secrets / gitleaks"
+          - "secrets / trufflehog"
+          - "drift / drift"
+          - "dependency-review / dependency-review"
+          - "review-gate"
+          - "pr-body / pr-body"
+      enforce_admins: true
+      required_linear_history: false
+      required_conversation_resolution: true
+      # No force push and no delete on main.
+      allow_force_pushes: false
+      allow_deletions: false
+      restrictions: null

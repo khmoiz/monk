@@ -1,0 +1,15 @@
+# Caller template. adopt.py replaces the zero sha with the software-factory main sha at adopt time.
+name: pr-body
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-body:
+    permissions:
+      contents: read
+    uses: khmoiz/software-factory/.github/workflows/reusable-pr-body.yml@5e76a050914b6a09cb548ae0f3ffdf03be039ecc  # v0.11.1
