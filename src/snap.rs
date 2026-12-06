@@ -26,29 +26,57 @@ fn git(dir: &Path) -> Command {
 #[cfg(unix)]
 fn sweep_stale(root: &Path) {
     let Ok(rd) = fs::read_dir(root) else { return };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(pid) =
-            name.strip_prefix("monk-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == std::process::id() || process_alive(pid) {
+    let mut scan: Vec<(String, u32)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let pid = name.strip_prefix("monk-")?.split('-').next()?.parse::<u32>().ok()?;
+            Some((name, pid))
+        })
+        .collect();
+    if scan.is_empty() {
+        return;
+    }
+    // Sorted, and a cursor file keeps the place: each snap checks the next SWEEP_MAX entries in order,
+    // wrapping. Live folders cannot hide dead ones, since every entry gets its turn within len / SWEEP_MAX snaps.
+    scan.sort();
+    let len = scan.len();
+    let cursor = root.join(SWEEP_CURSOR);
+    let start = fs::read_to_string(&cursor).ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0) % len;
+    let n = len.min(SWEEP_MAX);
+    // `libc` is not in Cargo.lock, so each pid costs one `kill` process. At most SWEEP_MAX per snap.
+    for k in 0..n {
+        let (name, pid) = &scan[(start + k) % len];
+        if *pid == std::process::id() || process_alive(*pid) {
             continue;
         }
-        let p = e.path();
+        let p = root.join(name);
         let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
     }
+    let _ = fs::write(&cursor, ((start + n) % len).to_string());
 }
 
+/// Where the sweep keeps its place. Its name has no `monk-` prefix, so the sweep never counts it.
+#[cfg(unix)]
+const SWEEP_CURSOR: &str = "sweep-cursor.txt";
+
+/// Max `monk-` scan folders the sweep checks in one snap.
+#[cfg(unix)]
+const SWEEP_MAX: usize = 50;
+
+/// `kill -0` succeeds for a live process. EPERM also means alive: the process belongs to another
+/// user. Only "no such process" means dead. LC_ALL=C keeps the error text in English.
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    Command::new("kill")
+    match Command::new("kill")
         .args(["-0", &pid.to_string()])
+        .env("LC_ALL", "C")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+    {
+        Ok(o) => o.status.success() || String::from_utf8_lossy(&o.stderr).contains("Operation not permitted"),
+        Err(_) => true,
+    }
 }
 
 /// Max bytes of new file content in one snapshot.
@@ -474,7 +502,9 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
         let last_index = tree_of(top, &format!("{last}^2"));
         // A secret keeps the staged state out of both the new and the newest snapshot. Then both have no
         // second parent, and the repeat snap is unchanged.
+        // With no HEAD the staged state is never stored (no second parent), so both sides have none.
         let same_index = match (&staged, &index_reason) {
+            _ if head.is_none() => last_index.is_none(),
             (Some(s), _) => last_index.as_deref() == Some(s.as_str()),
             (None, Some(_)) => last_index.is_none(),
             (None, None) => false,

@@ -21,7 +21,10 @@ impl Drop for Repo {
 pub fn env(c: &mut Command, root: &Path) {
     let cfg = root.join("gitconfig");
     let _ = fs::write(&cfg, "");
-    c.env("GIT_CONFIG_GLOBAL", cfg).env("GIT_CONFIG_NOSYSTEM", "1");
+    // The temp folder of every child is a scratch folder, so the snap sweep never touches the real one.
+    let tmp = root.join("tmp");
+    let _ = fs::create_dir_all(&tmp);
+    c.env("TMPDIR", tmp).env("GIT_CONFIG_GLOBAL", cfg).env("GIT_CONFIG_NOSYSTEM", "1");
     for (k, v) in [("NAME", "Test Person"), ("EMAIL", "test@example.invalid")] {
         c.env(format!("GIT_AUTHOR_{k}"), v).env(format!("GIT_COMMITTER_{k}"), v);
     }
