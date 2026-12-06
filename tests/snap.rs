@@ -33,16 +33,22 @@ fn snap_leaves_head_index_and_status_identical() {
     assert_eq!(files, ".gitignore\na.txt\nb.txt\nnew.txt\n", "no ignored file");
     assert_eq!(r.git(&["show", &format!("{sha}:a.txt")]), "two\n");
     let msg = r.git(&["log", "-1", "--format=%B", &sha]);
-    assert!(msg.contains("Monk-Task: demo\nMonk-Event: manual\nMonk-Git-State: clean\n"), "{msg}");
+    assert!(msg.contains("Monk-Task: demo\nMonk-Event: manual\nMonk-Git-State: none\n"), "{msg}");
 }
 
 #[test]
 fn task_ids_a_and_a_slash_1_do_not_collide() {
     let r = Repo::new();
+    // Each snap needs a change, or it makes no ref (see the unchanged rule).
+    let edit = |n: u32| r.write("a.txt", &format!("edit {n}\n"));
+    edit(1);
     assert_eq!(field(&r.snap(&["--task", "a/1"]), "ref"), "refs/monk/a%2F1/1");
+    edit(2);
     assert_eq!(field(&r.snap(&["--task", "a"]), "ref"), "refs/monk/a/1");
+    edit(3);
     assert_eq!(field(&r.snap(&["--task", "a"]), "ref"), "refs/monk/a/2");
     // The default task is the branch name.
+    edit(4);
     assert_eq!(field(&r.snap(&[]), "ref"), "refs/monk/main/1");
 }
 
@@ -256,8 +262,9 @@ fn snap_matches_disk(r: &Repo, task: &str) {
 fn a_same_size_edit_with_the_old_mtime_is_in_the_snapshot() {
     let r = Repo::new();
     same_size_setup(&r);
-    snap_matches_disk(&r, "s");
     same_size_edit(&r, 1);
+    snap_matches_disk(&r, "s");
+    same_size_edit(&r, 2);
     snap_matches_disk(&r, "s");
 }
 
@@ -269,4 +276,31 @@ fn fifty_same_size_edits_each_snap_matches_disk() {
         same_size_edit(&r, i);
         snap_matches_disk(&r, "loop");
     }
+}
+
+#[test]
+fn a_second_snap_with_no_change_makes_no_ref() {
+    let r = Repo::new();
+    r.write("a.txt", "edit\n");
+    let first = field(&r.snap(&["--task", "u"]), "ref");
+    let out = r.snap(&["--task", "u"]);
+    assert!(out.contains("\"unchanged\":true"), "{out}");
+    assert_eq!(field(&out, "ref"), first, "the newest ref is named");
+    assert_eq!(r.git(&["for-each-ref", "--format=%(refname)", "refs/monk/u/"]), "refs/monk/u/1\n");
+}
+
+#[test]
+fn a_snap_of_a_clean_tree_makes_no_ref() {
+    let r = Repo::new();
+    let out = r.snap(&["--task", "c"]);
+    assert_eq!(out.trim(), "{\"ref\":null,\"clean\":true}");
+    assert_eq!(r.git(&["for-each-ref", "refs/monk/"]), "", "no ref is made");
+}
+
+#[test]
+fn snap_help_names_the_one_file_count_rule() {
+    let r = Repo::new();
+    let o = r.monk(&["snap", "--help"]);
+    let text = String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("a rename counts once"), "{text}");
 }

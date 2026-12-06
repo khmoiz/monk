@@ -21,14 +21,20 @@ What it does:
 - It uses a temporary index (`GIT_INDEX_FILE`) and `git add -A`. So it obeys `.gitignore`.
 - It makes the commit with `write-tree` and `commit-tree`. The parent is HEAD.
 - It creates the ref only when the ref does not exist. Two snaps on one task get two numbers.
-- It stores the raw bytes of each regular file (`git hash-object --no-filters`). No clean filter, `text=auto`, `eol` or `ident` rule changes what is stored. A symlink keeps its target text.
-- It writes trailers: `Monk-Task`, `Monk-Event`, `Monk-Session`, `Monk-Next`, `Monk-Git-State`, `Monk-Skipped`, `Monk-Raw: 1` and one `Monk-Sha256: <hex> <path>` for each regular file. The sha256 sums sit in the commit message, not in the tree, so restore never writes them to a file.
+- It stores the raw bytes of each regular file (`git hash-object --no-filters`). No clean filter, `text=auto`, `eol` or `ident` rule changes the stored bytes. A symlink keeps its target text.
+- It writes trailers: `Monk-Task`, `Monk-Event`, `Monk-Session`, `Monk-Next`, `Monk-Git-State`, `Monk-Index`, `Monk-Skipped`, `Monk-Raw: 1` and one `Monk-Sha256: <hex> <path>` for each regular file. The sha256 sums sit in the commit message, not in the tree, so restore never writes them to a file.
+- It saves the staged state (the index) as a tree, in the `Monk-Index: <tree sha>` trailer. A trailer costs one tree object. A second parent would need an extra commit object and changes the parent shape, so monk uses the trailer. Without a trailer (a conflicted merge), `restore --index` refuses.
 - It snaps during a merge, rebase or cherry-pick too. `Monk-Git-State` records the state.
+- It makes no ref when the tree equals HEAD (clean). It makes no ref when the tree equals the newest ref of the task (unchanged).
+- The file count is one rule, also used by restore: the number of changed paths from HEAD to the snapshot. A path that the snapshot removes counts too. A rename counts once, as its new path. A skipped file is not counted.
 - It scans the new file content with `gitleaks dir`. It leaves out each file with a finding and names it.
 - It leaves out each file whose name has a control character, for example a newline. The reason is `unsafe name`.
 - It stops with no ref when a gitleaks finding matches no file.
 - It leaves out the largest files when the new content is over 20 MB, and names them. A symlink counts as its own size, not the size of its target.
 - It prints JSON: `{ref, sha, files, skipped, git_state}`. Use `--plain` for text.
+- It prints `{"ref":null,"clean":true}` and makes no ref when the working tree equals HEAD.
+- It prints `{"ref":"<newest ref>","unchanged":true}` and makes no ref when the tree equals the newest ref of the task.
+- `git_state` is `none` (no rebase, merge or cherry-pick in progress), `merge`, `rebase`, `cherry-pick` or `detached`. Before 1.0, monk renamed the value `clean` to `none`, because `clean` read as "no changes". The JSON field stays `git_state`.
 
 What it does not do:
 
@@ -40,7 +46,7 @@ What it does not do:
 
 ## restore
 
-`monk restore <ref> [--into-new-worktree <dir>] [-- <path>...]` applies a snapshot onto the current HEAD.
+`monk restore <ref> [--into-new-worktree <dir>] [--index] [-- <path>...]` applies a snapshot onto the current HEAD.
 
 What it does:
 
@@ -52,7 +58,8 @@ What it does:
 - With paths after `--`, it restores only those paths.
 - With `--into-new-worktree <dir>`, it makes a new worktree at HEAD (detached) and restores there.
 - It writes all files or none. On a conflict, it writes conflict markers only into the files that conflict and names them. It writes no other file. The exit code is 5.
-- It prints JSON: `{sha, dir, files}`.
+- It prints JSON: `{sha, dir, files}`. `files` uses the same count rule as snap: changed paths, a rename once.
+- With `--index`, it puts back the staged state saved with the snapshot (`git read-tree` of the `Monk-Index` tree), after monk writes the files and checks them. The default does not touch the index, as before. `--index` is for the whole snapshot: with paths it exits 4. A snapshot without `Monk-Index` exits 4.
 
 What it does not do:
 
@@ -61,7 +68,7 @@ What it does not do:
 - It does not restore into a dirty tree. It names the dirty files and exits with code 4. Untracked files count as dirty.
 - It does not run when `index.lock` exists. It names the lock, does not remove it, and exits with code 4.
 - It does not overwrite newer work without a conflict marker.
-- It does not restore the index of the snapshot time or move HEAD.
+- It does not restore the index unless you give `--index`, and it does not move HEAD.
 
 ## log
 

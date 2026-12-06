@@ -26,6 +26,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Save the working tree under refs/monk/<task>/<n>. HEAD, the index and the tree do not change.
+    ///
+    /// No ref is made when the tree equals HEAD (prints {"ref":null,"clean":true}), or when the tree
+    /// equals the newest ref of the task (prints {"ref":<ref>,"unchanged":true}).
+    ///
+    /// The file count is one rule, also used by restore: the changed paths against HEAD, counting
+    /// deletes, and a rename counts once (as its new path). A skipped file is not counted.
+    ///
+    /// git_state: none, merge, rebase, cherry-pick or detached. `none` means no operation is in progress.
     Snap {
         /// Task id. Default: the branch name.
         #[arg(long)]
@@ -47,12 +55,19 @@ enum Command {
         plain: bool,
     },
     /// Apply a snapshot (3-way, against its parent) onto HEAD. Refuses a dirty tree and an index.lock.
+    ///
+    /// The file count is one rule, also used by snap: changed paths, deletes counted, a rename counted once.
+    ///
+    /// --index also puts back the staged state saved with the snapshot. It is whole-snapshot only (not with paths).
     Restore {
         /// The snapshot ref or sha, for example refs/monk/main/1.
         r#ref: String,
         /// Restore into a new worktree at this folder (HEAD, detached). Works on a dirty tree.
         #[arg(long, value_name = "DIR")]
         into_new_worktree: Option<std::path::PathBuf>,
+        /// Also put back the staged state (the index) that the snapshot saved.
+        #[arg(long)]
+        index: bool,
         /// Restore only these paths.
         #[arg(last = true)]
         paths: Vec<String>,
@@ -88,10 +103,10 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Command::Restore { r#ref, into_new_worktree, paths } => {
+        Command::Restore { r#ref, into_new_worktree, index, paths } => {
             let res = top()
                 .map_err(restore::Fail::Error)
-                .and_then(|t| restore::restore(&t, &r#ref, into_new_worktree.as_deref(), &paths));
+                .and_then(|t| restore::restore(&t, &r#ref, into_new_worktree.as_deref(), &paths, index));
             let (code, msg) = match res {
                 Ok(d) => {
                     println!("{}", restore::json(&d));

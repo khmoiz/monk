@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::git::{git, js, line, rev, run, run_in, sha256_file, split0, EMPTY_TREE};
-use crate::snap::git_path;
+use crate::snap::{changed_paths, git_path};
 
 pub enum Fail {
     /// monk did nothing: a lock file or a dirty tree.
@@ -182,7 +182,19 @@ fn apply_paths(dir: &Path, patch: &[u8]) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Result<Done, Fail> {
+/// The staged state (index tree) saved with a snapshot: the `Monk-Index` trailer. None when it has none.
+fn index_tree(top: &Path, sha: &str) -> Result<Option<String>, String> {
+    let mut c = git(top);
+    c.args(["log", "-1", "--format=%B", sha]);
+    let msg = String::from_utf8_lossy(&run(c)?).into_owned();
+    Ok(msg
+        .lines()
+        .find_map(|l| l.strip_prefix("Monk-Index: "))
+        .map(|t| t.trim().to_string())
+        .filter(|t| t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String], index: bool) -> Result<Done, Fail> {
     // Never delete the lock: a git process may still own it.
     let lock = git_path(top, "index.lock")?;
     if lock.exists() {
@@ -204,6 +216,20 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
     let sha = rev(top, &full).ok_or_else(|| format!("no snapshot named {r:?}"))?;
     let base = rev(top, &format!("{sha}^")).unwrap_or_else(|| EMPTY_TREE.into());
     let sums = raw_sums(top, &sha)?;
+    // Checked before any write: --index is for the whole snapshot, and needs the saved staged state.
+    let staged = if index {
+        if !paths.is_empty() {
+            return Err(Fail::Refused("--index restores the whole snapshot. Do not give paths with it".into()));
+        }
+        match index_tree(top, &sha)? {
+            Some(t) => Some(t),
+            None => {
+                return Err(Fail::Refused("this snapshot has no saved staged state (no Monk-Index trailer)".into()))
+            }
+        }
+    } else {
+        None
+    };
     let dir = match into {
         Some(d) => {
             let mut c = git(top);
@@ -319,7 +345,15 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
         }
         verified = unchecked.is_empty();
     }
-    Ok(Done { sha, dir, files, unchecked, verified })
+    // The staged state, last: only after the files are written and checked. It touches no working file.
+    if let Some(t) = &staged {
+        let mut c = git(&dir);
+        c.args(["read-tree", t]);
+        line(c)?;
+    }
+    // The same count rule as snap: changed paths, a rename once.
+    let counted = changed_paths(top, &base, &sha, paths)?;
+    Ok(Done { sha, dir, files: counted, unchecked, verified })
 }
 
 pub fn json(d: &Done) -> String {

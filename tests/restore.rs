@@ -91,7 +91,8 @@ fn restore_of_an_unknown_ref_fails() {
 #[test]
 fn log_prints_json_lines_with_trailers_in_n_order() {
     let r = Repo::new();
-    for _ in 0..11 {
+    for i in 0..11 {
+        r.write("a.txt", &format!("{i}\n"));
         r.snap(&["--task", "a", "--session", "s1"]);
     }
     r.snap(&["--task", "b", "--next", "fix it"]);
@@ -103,7 +104,7 @@ fn log_prints_json_lines_with_trailers_in_n_order() {
     assert_eq!(refs, want, "ordered by n as a number");
     let first = out.lines().next().unwrap();
     assert!(first.contains("\"n\":1,") && first.contains("\"session\":\"s1\""), "{first}");
-    assert!(first.contains("\"git_state\":\"clean\"") && first.contains("\"skipped\":[]"), "{first}");
+    assert!(first.contains("\"git_state\":\"none\"") && first.contains("\"skipped\":[]"), "{first}");
     let all = String::from_utf8(r.monk(&["log"]).stdout).unwrap();
     assert_eq!(all.lines().count(), 12);
     assert!(all.lines().last().unwrap().contains("\"next\":\"fix it\""), "{all}");
@@ -387,4 +388,31 @@ fn a_mismatch_names_the_written_files_and_how_to_recover() {
         "{}",
         err(&o)
     );
+}
+
+#[test]
+fn snap_and_restore_count_a_rename_once() {
+    let r = Repo::new();
+    fs::rename(r.dir().join("a.txt"), r.dir().join("renamed.txt")).unwrap();
+    let out = r.snap(&["--task", "rn"]);
+    assert!(out.contains("\"files\":1,"), "{out}");
+    let rf = field(&out, "ref");
+    fs::remove_file(r.dir().join("renamed.txt")).unwrap();
+    r.git(&["checkout", "-q", "--", "a.txt"]);
+    let o = r.monk(&["restore", &rf]);
+    assert!(o.status.success(), "{}", err(&o));
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(text.contains("\"files\":[\"renamed.txt\"]"), "one path for the rename: {text}");
+}
+
+#[test]
+fn restore_index_puts_back_a_staged_rename() {
+    let r = Repo::new();
+    r.git(&["mv", "a.txt", "renamed.txt"]);
+    let rf = field(&r.snap(&["--task", "ix"]), "ref");
+    r.git(&["reset", "-q", "--hard"]);
+    assert_eq!(r.git(&["status", "--porcelain"]), "", "clean before the restore");
+    let o = r.monk(&["restore", &rf, "--index"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(r.git(&["status", "--porcelain"]), "R  a.txt -> renamed.txt\n", "the staged rename is back");
 }

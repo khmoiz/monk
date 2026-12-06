@@ -58,7 +58,8 @@ pub fn git_path(top: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(top.join(line(c)?))
 }
 
-/// `clean`, `merge`, `rebase`, `cherry-pick` or `detached`.
+/// `none`, `merge`, `rebase`, `cherry-pick` or `detached`. `none` means no operation is in progress,
+/// not that the tree has no changes.
 fn git_state(top: &Path) -> Result<&'static str, String> {
     for (file, state) in [
         ("rebase-merge", "rebase"),
@@ -72,7 +73,22 @@ fn git_state(top: &Path) -> Result<&'static str, String> {
     }
     let mut c = git(top);
     c.args(["symbolic-ref", "-q", "HEAD"]);
-    Ok(if run(c).is_ok() { "clean" } else { "detached" })
+    Ok(if run(c).is_ok() { "none" } else { "detached" })
+}
+
+/// The one file count rule, used by snap and restore: the changed paths from `base` to `to`
+/// (a commit or a tree), limited to `paths`. Deletes count. A rename counts once, as its new path.
+pub fn changed_paths(dir: &Path, base: &str, to: &str, paths: &[String]) -> Result<Vec<String>, String> {
+    let mut c = git(dir);
+    c.args(["diff", "--name-only", "-z", "-M", base, to, "--"]).args(paths);
+    Ok(split0(&run(c)?))
+}
+
+/// The tree sha of a snapshot or ref. None when it does not exist.
+fn tree_of(top: &Path, r: &str) -> Option<String> {
+    let mut c = git(top);
+    c.args(["rev-parse", "-q", "--verify", &format!("{r}^{{tree}}")]);
+    line(c).ok()
 }
 
 /// The branch name, also during a rebase. Else `detached`.
@@ -131,7 +147,7 @@ fn one_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
 }
 
-pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
+pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
     let head = rev(top, "HEAD");
     let state = git_state(top)?;
     let task = o.task.clone().unwrap_or_else(|| default_task(top));
@@ -152,6 +168,10 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
     };
     g(&["add", "-A", "--", "."], None)?;
     let base = head.as_deref().unwrap_or(EMPTY_TREE);
+    // Clean: the working tree equals HEAD (no change, no untracked file that is not ignored). No ref.
+    if g(&["diff", "--cached", "--quiet", base], None).is_ok() {
+        return Ok(Outcome::Clean);
+    }
     let diff = ["diff", "--cached", "--name-only", "-z", "--no-renames"];
     let names = g(&[&diff[..], &["--diff-filter=d", base]].concat(), None)?;
     let files = split0(&names);
@@ -235,6 +255,31 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
     }
     let tree = String::from_utf8_lossy(&g(&["write-tree"], None)?).trim().to_string();
 
+    // Unchanged: the tree equals the tree of the newest ref of this task. No ref is made.
+    let prefix = format!("refs/monk/{}/", encode_task(&task));
+    let mut c = git(top);
+    c.args(["for-each-ref", "--format=%(refname)", &prefix]);
+    let list = line(c)?;
+    let newest = list.lines().filter_map(|r| r.strip_prefix(&prefix)?.parse::<u64>().ok()).max();
+    if let Some(m) = newest {
+        let last = format!("{prefix}{m}");
+        if tree_of(top, &last).as_deref() == Some(tree.as_str()) {
+            return Ok(Outcome::Unchanged(last));
+        }
+    }
+    // The staged state: the real index as a tree, with no re-hash. It is stored as a trailer. write-tree
+    // runs on a copy of the index, so the real index bytes never change. None when it cannot be written
+    // (for example, during a conflicted merge).
+    let copy = tmp.dir.join("index.copy");
+    let index_tree = git_path(top, "index").ok().and_then(|real| fs::copy(real, &copy).ok()).and_then(|_| {
+        let mut c = git(top);
+        c.env("GIT_INDEX_FILE", &copy).arg("write-tree");
+        line(c).ok()
+    });
+
+    // One file count, the same rule restore uses: changed paths from HEAD, a rename once.
+    let counted = changed_paths(top, base, &tree, &[])?.len();
+
     let mut msg = format!(
         "monk snap {}\n\nMonk-Task: {}\nMonk-Event: {}\n",
         one_line(&task),
@@ -248,6 +293,9 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
         msg += &format!("Monk-Next: {}\n", one_line(n));
     }
     msg += &format!("Monk-Git-State: {state}\n");
+    if let Some(t) = &index_tree {
+        msg += &format!("Monk-Index: {t}\n");
+    }
     // Raw snapshots: restore checks the written bytes against these sha256 sums. They sit in the
     // message, not in the tree, so restore never writes them to a file.
     msg += "Monk-Raw: 1\n";
@@ -270,11 +318,7 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
     let sha = String::from_utf8_lossy(&run_in(c, Some(msg.as_bytes()))?).trim().to_string();
 
     // Create-only: update-ref with an empty old value fails when the ref exists. Then try the next n.
-    let prefix = format!("refs/monk/{}/", encode_task(&task));
-    let mut c = git(top);
-    c.args(["for-each-ref", "--format=%(refname)", &prefix]);
-    let list = line(c)?;
-    let first = list.lines().filter_map(|r| r.strip_prefix(&prefix)?.parse::<u64>().ok()).max().map_or(1, |m| m + 1);
+    let first = newest.map_or(1, |m| m + 1);
     let mut err = String::new();
     for n in (first..).take(100) {
         let r = format!("{prefix}{n}");
@@ -282,13 +326,7 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
         c.args(["update-ref", &r, &sha, ""]);
         match run(c) {
             Ok(_) => {
-                return Ok(Snap {
-                    r#ref: r,
-                    sha,
-                    files: files.len() - skipped.len(),
-                    skipped,
-                    git_state: state.into(),
-                });
+                return Ok(Outcome::Made(Snap { r#ref: r, sha, files: counted, skipped, git_state: state.into() }));
             }
             Err(e) => err = e,
         }
@@ -296,7 +334,32 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
     Err(format!("cannot create a ref under {prefix}: {err}"))
 }
 
-pub fn json(s: &Snap) -> String {
+/// What snap did. Only `Made` creates a ref.
+pub enum Outcome {
+    Made(Snap),
+    /// The tree equals the newest ref of the task. The ref is returned.
+    Unchanged(String),
+    /// The working tree equals HEAD.
+    Clean,
+}
+
+pub fn json(o: &Outcome) -> String {
+    match o {
+        Outcome::Unchanged(r) => format!("{{\"ref\":{},\"unchanged\":true}}", js(r)),
+        Outcome::Clean => "{\"ref\":null,\"clean\":true}".into(),
+        Outcome::Made(s) => json_snap(s),
+    }
+}
+
+pub fn plain(o: &Outcome) -> String {
+    match o {
+        Outcome::Unchanged(r) => format!("unchanged: {r} has the same tree. No new snapshot"),
+        Outcome::Clean => "clean: the working tree equals HEAD. No snapshot made".into(),
+        Outcome::Made(s) => plain_snap(s),
+    }
+}
+
+fn json_snap(s: &Snap) -> String {
     let sk: Vec<String> =
         s.skipped.iter().map(|(f, why)| format!("{{\"path\":{},\"reason\":{}}}", js(f), js(why))).collect();
     format!(
@@ -309,7 +372,7 @@ pub fn json(s: &Snap) -> String {
     )
 }
 
-pub fn plain(s: &Snap) -> String {
+fn plain_snap(s: &Snap) -> String {
     let mut o = format!("{} {} ({} files, git state {})", s.r#ref, &s.sha[..12], s.files, s.git_state);
     for (f, why) in &s.skipped {
         o += &format!("\nskipped ({why}): {f}");
