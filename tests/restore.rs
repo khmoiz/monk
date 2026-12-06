@@ -299,9 +299,9 @@ fn a_git_dir_path_is_never_written_when_apply_fails() {
     // The snapshot changes a.txt, and HEAD later changes the same line: git apply must fail.
     let two = blob(&r, "two\n");
     let content = blob(&r, "#!/bin/sh\necho owned\n");
-    let hk = feed(&r, &["mktree"], &format!("100644 blob {content}\tpre-commit\n")).trim().to_string();
-    let hooks = feed(&r, &["mktree"], &format!("040000 tree {hk}\thooks\n")).trim().to_string();
-    let dotgit = feed(&r, &["mktree"], &format!("040000 tree {hooks}\t.git\n")).trim().to_string();
+    // .git/hooks/pre-commit: the .git tree holds hooks, hooks holds pre-commit.
+    let hooks = feed(&r, &["mktree"], &format!("100644 blob {content}\tpre-commit\n")).trim().to_string();
+    let dotgit = feed(&r, &["mktree"], &format!("040000 tree {hooks}\thooks\n")).trim().to_string();
     let rf = craft(
         &r,
         "gd",
