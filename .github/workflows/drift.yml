@@ -15,4 +15,4 @@ jobs:
       contents: read
     uses: khmoiz/software-factory/.github/workflows/reusable-drift.yml@5e76a050914b6a09cb548ae0f3ffdf03be039ecc  # v0.11.1
     with:
-      check_settings: false  # adopt.py sets false for private repos: the free plan has no branch protection there
+      check_settings: true

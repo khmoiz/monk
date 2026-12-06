@@ -1,4 +1,4 @@
-# Copy to .github/settings.yml. Read by the Settings app (repository-settings/app).
+# Read by the Settings app (repository-settings/app).
 # Install the app on the repo. Changes apply when this file lands on the default branch.
 repository:
   # Security. Keep every switch enabled.
@@ -32,6 +32,7 @@ branches:
           - "secrets / trufflehog"
           - "drift / drift"
           - "dependency-review / dependency-review"
+          - "review-gate"
           - "pr-body / pr-body"
       enforce_admins: true
       required_linear_history: false
