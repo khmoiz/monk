@@ -1,6 +1,7 @@
 //! The temp folder sweep and no-HEAD repeat snaps. Names and paths are invented.
 //! The child monk gets a scratch TMPDIR (see common::env), so the real temp folder is never swept.
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -14,6 +15,7 @@ fn snap_out(r: &Repo) -> Output {
     c.output().unwrap()
 }
 
+#[cfg(unix)] // Only the Unix sweep tests count scan folders.
 fn scan_folders(tmp: &Path) -> usize {
     fs::read_dir(tmp).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("monk-")).count()
 }
