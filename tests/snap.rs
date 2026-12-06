@@ -304,3 +304,14 @@ fn snap_help_names_the_one_file_count_rule() {
     let text = String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(text.contains("a rename counts once"), "{text}");
 }
+
+#[test]
+fn stage_then_snap_again_makes_a_new_ref_with_the_new_index() {
+    let r = Repo::new();
+    r.write("a.txt", "edit\n");
+    assert_eq!(field(&r.snap(&["--task", "ix2"]), "ref"), "refs/monk/ix2/1");
+    r.git(&["add", "a.txt"]);
+    let out = r.snap(&["--task", "ix2"]);
+    assert_eq!(field(&out, "ref"), "refs/monk/ix2/2", "{out}");
+    assert_eq!(r.git(&["show", "refs/monk/ix2/2^2:a.txt"]), "edit\n", "the staged state is the second parent");
+}

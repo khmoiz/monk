@@ -85,10 +85,40 @@ pub fn changed_paths(dir: &Path, base: &str, to: &str, paths: &[String]) -> Resu
 }
 
 /// The tree sha of a snapshot or ref. None when it does not exist.
-fn tree_of(top: &Path, r: &str) -> Option<String> {
+pub fn tree_of(top: &Path, r: &str) -> Option<String> {
     let mut c = git(top);
     c.args(["rev-parse", "-q", "--verify", &format!("{r}^{{tree}}")]);
     line(c).ok()
+}
+
+/// The real index as a tree, written from a copy of the index, so the real index bytes never change.
+/// The paths in `drop` are removed from the copy first. None when the index cannot be written (for
+/// example, during a conflicted merge).
+fn index_tree(top: &Path, dir: &Path, drop: &[String]) -> Option<String> {
+    let copy = dir.join("index.copy");
+    fs::copy(git_path(top, "index").ok()?, &copy).ok()?;
+    if !drop.is_empty() {
+        let mut c = git(top);
+        c.env("GIT_INDEX_FILE", &copy).args(["update-index", "-z", "--force-remove", "--stdin"]);
+        let input: Vec<u8> = drop.iter().flat_map(|f| f.bytes().chain([0])).collect();
+        run_in(c, Some(&input)).ok()?;
+    }
+    let mut c = git(top);
+    c.env("GIT_INDEX_FILE", &copy).arg("write-tree");
+    line(c).ok()
+}
+
+/// Writes a commit with a fixed identity: snapshots are local refs, and CI machines often have no user.name.
+fn commit_tree(top: &Path, tree: &str, parents: &[&str], msg: &str) -> Result<String, String> {
+    let mut c = git(top);
+    c.args(["commit-tree", tree, "-F", "-"]);
+    for p in parents {
+        c.args(["-p", p]);
+    }
+    for (k, v) in [("NAME", "monk"), ("EMAIL", "monk@localhost")] {
+        c.env(format!("GIT_AUTHOR_{k}"), v).env(format!("GIT_COMMITTER_{k}"), v);
+    }
+    Ok(String::from_utf8_lossy(&run_in(c, Some(msg.as_bytes()))?).trim().to_string())
 }
 
 /// The branch name, also during a rebase. Else `detached`.
@@ -168,8 +198,12 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
     };
     g(&["add", "-A", "--", "."], None)?;
     let base = head.as_deref().unwrap_or(EMPTY_TREE);
-    // Clean: the working tree equals HEAD (no change, no untracked file that is not ignored). No ref.
-    if g(&["diff", "--cached", "--quiet", base], None).is_ok() {
+    // Clean: the working tree equals HEAD (no change, no untracked file that is not ignored) and the
+    // index equals HEAD too. Then no ref. A staged change counts as a change.
+    let head_tree = tree_of(top, "HEAD").unwrap_or_else(|| EMPTY_TREE.into());
+    if g(&["diff", "--cached", "--quiet", base], None).is_ok()
+        && index_tree(top, &tmp.dir, &[]).as_deref() == Some(&head_tree)
+    {
         return Ok(Outcome::Clean);
     }
     let diff = ["diff", "--cached", "--name-only", "-z", "--no-renames"];
@@ -254,8 +288,13 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
         };
     }
     let tree = String::from_utf8_lossy(&g(&["write-tree"], None)?).trim().to_string();
+    // The staged state: the real index as a tree. The skipped paths are dropped from it, so a secret
+    // never gets stored through the index. None when it cannot be written (for example, during a
+    // conflicted merge).
+    let dropped: Vec<String> = skipped.iter().map(|(f, _)| f.clone()).collect();
+    let staged = index_tree(top, &tmp.dir, &dropped);
 
-    // Unchanged: the tree equals the tree of the newest ref of this task. No ref is made.
+    // Unchanged: the tree and the staged state equal the newest ref of this task. No ref is made.
     let prefix = format!("refs/monk/{}/", encode_task(&task));
     let mut c = git(top);
     c.args(["for-each-ref", "--format=%(refname)", &prefix]);
@@ -263,19 +302,11 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
     let newest = list.lines().filter_map(|r| r.strip_prefix(&prefix)?.parse::<u64>().ok()).max();
     if let Some(m) = newest {
         let last = format!("{prefix}{m}");
-        if tree_of(top, &last).as_deref() == Some(tree.as_str()) {
+        let same_index = staged.is_some() && tree_of(top, &format!("{last}^2")) == staged;
+        if tree_of(top, &last).as_deref() == Some(tree.as_str()) && same_index {
             return Ok(Outcome::Unchanged(last));
         }
     }
-    // The staged state: the real index as a tree, with no re-hash. It is stored as a trailer. write-tree
-    // runs on a copy of the index, so the real index bytes never change. None when it cannot be written
-    // (for example, during a conflicted merge).
-    let copy = tmp.dir.join("index.copy");
-    let index_tree = git_path(top, "index").ok().and_then(|real| fs::copy(real, &copy).ok()).and_then(|_| {
-        let mut c = git(top);
-        c.env("GIT_INDEX_FILE", &copy).arg("write-tree");
-        line(c).ok()
-    });
 
     // One file count, the same rule restore uses: changed paths from HEAD, a rename once.
     let counted = changed_paths(top, base, &tree, &[])?.len();
@@ -293,9 +324,6 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
         msg += &format!("Monk-Next: {}\n", one_line(n));
     }
     msg += &format!("Monk-Git-State: {state}\n");
-    if let Some(t) = &index_tree {
-        msg += &format!("Monk-Index: {t}\n");
-    }
     // Raw snapshots: restore checks the written bytes against these sha256 sums. They sit in the
     // message, not in the tree, so restore never writes them to a file.
     msg += "Monk-Raw: 1\n";
@@ -306,16 +334,16 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
     for (f, why) in &skipped {
         msg += &format!("Monk-Skipped: {} ({why})\n", one_line(f));
     }
-    let mut c = git(top);
-    c.args(["commit-tree", &tree, "-F", "-"]);
-    if let Some(h) = &head {
-        c.args(["-p", h]);
-    }
-    // A fixed identity: snapshots are local refs, and CI machines often have no user.name.
-    for (k, v) in [("NAME", "monk"), ("EMAIL", "monk@localhost")] {
-        c.env(format!("GIT_AUTHOR_{k}"), v).env(format!("GIT_COMMITTER_{k}"), v);
-    }
-    let sha = String::from_utf8_lossy(&run_in(c, Some(msg.as_bytes()))?).trim().to_string();
+    // Like `git stash`: the staged state is a commit (parent HEAD) and the second parent of the snapshot.
+    // Each parent is then reachable from the ref. HEAD stays the first parent. With no HEAD, there is no
+    // second parent, so the staged state is not stored.
+    let index_commit = match (&staged, &head) {
+        (Some(s), Some(h)) => Some(commit_tree(top, s, &[h.as_str()], "monk index\n")?),
+        _ => None,
+    };
+    let mut parents: Vec<&str> = head.iter().map(String::as_str).collect();
+    parents.extend(index_commit.iter().map(String::as_str));
+    let sha = commit_tree(top, &tree, &parents, &msg)?;
 
     // Create-only: update-ref with an empty old value fails when the ref exists. Then try the next n.
     let first = newest.map_or(1, |m| m + 1);
