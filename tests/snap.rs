@@ -65,7 +65,10 @@ fn two_concurrent_snaps_on_one_task_get_different_n() {
     let (x, y) = (spawn(), spawn());
     assert!(x.wait_with_output().unwrap().status.success());
     assert!(y.wait_with_output().unwrap().status.success());
-    assert_eq!(r.git(&["for-each-ref", "--format=%(refname)", "refs/monk/t/"]), "refs/monk/t/1\nrefs/monk/t/2\n");
+    // Two snaps of one tree: the second may see the first ref and make none (unchanged). Either way the
+    // numbers never collide, and no snap fails.
+    let refs = r.git(&["for-each-ref", "--format=%(refname)", "refs/monk/t/"]);
+    assert!(refs == "refs/monk/t/1\n" || refs == "refs/monk/t/1\nrefs/monk/t/2\n", "{refs}");
 }
 
 #[test]
