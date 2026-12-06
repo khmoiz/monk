@@ -7,7 +7,7 @@ The hook reads one JSON object on stdin. It always exits 0 and prints nothing on
 Prerequisites:
 
 - `monk` on your PATH. Build with `cargo install --path .` in the monk repo.
-- gitleaks on your PATH. A snap stops without it, and the hook logs `snap-failed`.
+- gitleaks on your PATH. The hook needs gitleaks. Without it, the hook logs `snap-failed` and snaps nothing.
 
 ## Hermes
 

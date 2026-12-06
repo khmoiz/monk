@@ -127,6 +127,7 @@ fn snap(top: &Path, session: Option<&str>) -> Result<(), &'static str> {
         c.arg(format!("--session={s}"));
     }
     let mut child = c.spawn().map_err(|_| "spawn")?;
+    let pid = child.id();
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -135,13 +136,36 @@ fn snap(top: &Path, session: Option<&str>) -> Result<(), &'static str> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                cleanup(top, pid);
                 return Err("timeout");
             }
             Err(_) => {
                 let _ = child.kill();
+                cleanup(top, pid);
                 return Err("wait");
             }
         }
+    }
+}
+
+/// A killed snap skips its Drop, so its temp index, lock and scan folder stay behind. Remove the
+/// ones named with the killed pid (`monk-<pid>-...`): in the git dir and in the temp folder.
+fn cleanup(top: &Path, pid: u32) {
+    let prefix = format!("monk-{pid}-");
+    if let Some(gd) = git_out(top, &["rev-parse", "--git-dir"]) {
+        remove_prefixed(&top.join(gd), &prefix);
+    }
+    remove_prefixed(&std::env::temp_dir(), &prefix);
+}
+
+fn remove_prefixed(dir: &Path, prefix: &str) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(prefix) {
+            continue;
+        }
+        let p = e.path();
+        let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
     }
 }
 

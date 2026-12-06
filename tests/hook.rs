@@ -221,6 +221,7 @@ fn a_hook_that_cannot_snap_exits_zero_and_logs_one_line() {
 #[test]
 fn a_snap_over_two_seconds_is_stopped_and_logged() {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::time::Instant;
     let r = Repo::new();
     r.write("a.txt", "slow\n");
@@ -228,13 +229,25 @@ fn a_snap_over_two_seconds_is_stopped_and_logged() {
     fs::write(&fake, "#!/bin/sh\nsleep 8\n").unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     let json = hermes("write_file", &obj("path", &path(&r, "a.txt")), &cwd(&r));
+    let tmp = r.0.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
     let start = Instant::now();
-    let o = hook_env(&r, &json, &[("MONK_GITLEAKS", fake.to_str().unwrap())]);
+    let o = hook_env(&r, &json, &[("MONK_GITLEAKS", fake.to_str().unwrap()), ("TMPDIR", tmp.to_str().unwrap())]);
     assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     assert_quiet(&o);
     let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
     assert!(log.contains("error=timeout"), "{log}");
     assert_eq!(refs(&r), 0, "no ref from the stopped snap");
+    // The killed snap skipped its Drop. The hook removed its temp index, lock and scan folder.
+    let left = |d: &Path| -> Vec<String> {
+        fs::read_dir(d)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("monk-"))
+            .collect()
+    };
+    assert!(left(&r.dir().join(".git")).is_empty(), "left in .git: {:?}", left(&r.dir().join(".git")));
+    assert!(left(&tmp).is_empty(), "left in TMPDIR: {:?}", left(&tmp));
 }
 
 #[test]
