@@ -216,6 +216,7 @@ fn bad_json_exits_zero_and_logs_the_kind_only() {
     assert!(err(&o).contains("error=bad-json"), "{}", err(&o));
 }
 
+#[cfg(unix)] // Windows ignores chmod a-w, so the snap does not fail there.
 #[test]
 fn a_hook_that_cannot_snap_exits_zero_and_logs_one_line() {
     let r = Repo::new();
