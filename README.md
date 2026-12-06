@@ -108,7 +108,7 @@ What it does:
 - It finds the repo from the target, not from `cwd`. For a write tool, the folder of the path. For a shell tool, `workdir`, else a leading `cd <dir> &&`, else `cwd`. A folder outside any git work tree is a no-op.
 - It runs `monk snap --event pre-write` with the payload `session_id` in the repo. The default task is the branch name.
 - It never blocks the tool. It always exits 0 and prints nothing on stdout. Exit code 2 is the only code that blocks a tool in these hosts, so monk never uses it here.
-- It stops the snap after 5 seconds and logs the stop. It also prints one stderr line, `monk: snap timed out, nothing saved`.
+- It stops the snap after 5 seconds and logs the stop. It also prints one stderr line, `monk: snap timed out, nothing saved`. The limit is 5 seconds by default. `MONK_HOOK_TIMEOUT_SECS` sets it from 1 to 120. Any other value gives 5 seconds.
 - An error becomes one line in `<git-common-dir>/monk/hook.log`: a time, the tool name, the event name and the error kind (`bad-json`, `snap-failed`, `timeout`, `spawn`, `wait`, `read`, `panic`). It never logs the command text or file content, because they can hold secrets. With no repo, the line goes to stderr.
 
 What it does not do:

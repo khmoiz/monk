@@ -8,8 +8,8 @@ Prerequisites:
 
 - `monk` on your PATH. Build with `cargo install --path .` in the monk repo.
 - gitleaks on your PATH. The hook needs gitleaks. Without it, the hook logs `snap-failed` and snaps nothing.
+- Scan folders: a snap copies changed file contents into a scan folder under the temp folder, `monk-<pid>-*`, and removes it when it ends. The hook kills a timed-out snap and removes its scan folder. A snap killed by a signal leaves one behind. The next snap removes those folders whose pid is gone.
 - Time limit: the snap stops after 5 seconds by default, and it logs `timeout`. It also prints one line on stderr, `monk: snap timed out, nothing saved`, and still exits 0 with nothing on stdout. Set `MONK_HOOK_TIMEOUT_SECS` to a whole number from 1 to 120 (for example `MONK_HOOK_TIMEOUT_SECS=30`) to change the limit. Any other value gives 5 seconds.
-- Clean-blob cache: after a clean scan, monk records each blob id it scanned in `<git-common-dir>/monk/scanned`. A later snap scans only the blobs that are not in that file, so a large change that is already scanned costs little. A blob with a finding is never recorded. The file starts with a fingerprint (the `gitleaks version` output and the sha256 of `.gitleaks.toml`, or `none`). A new fingerprint starts a new cache. When the file passes 200,000 ids, monk keeps the newest 100,000.
 - On a timeout, Unix stops the whole snap process group (TERM, then KILL after 100 ms), so a gitleaks child stops too. Windows stops only the snap process: a gitleaks child can keep running there.
 
 ## Hermes
@@ -55,7 +55,7 @@ Claude Code reads hooks from `settings.json`: the user file `~/.claude/settings.
 
 - Write tools: `write_file`, `patch`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`.
 - Shell tools with a risky command: `terminal`, `Bash`. Risky means an output redirect (not `2>&1` or `>/dev/null`), `rm`, `mv`, `cp`, `tee`, `dd`, `truncate`, `shred`, `unlink`, `rsync`, `install`, `ln`, `sed -i`, `perl -i` (any flag with `i`, such as `-pi`), `find ... -delete`, an inline script (`python[0-9.]* -c`, `node` with `-e`, `--eval`, `-p` or `--print`, `ruby -e`), `git commit --amend`, or a git command that can drop work (`checkout`, `restore`, `reset`, `clean`, `switch`, `rebase`, `merge`, `pull`, `stash`, `revert`, `cherry-pick`, `apply`, `am`).
-- `git branch -D` is not risky. monk saves the working tree, not branches, so a deleted branch is not in a snapshot.
+- `git branch -D` is not risky. monk saves the working tree, not branches, so a removed branch is not in a snapshot.
 - A `cd` folder comes from `~` or `~/x` (expanded from HOME). `cd -` and a folder that does not exist fall back to the payload `cwd`.
 - Two hooks that run at once on one state can make two refs for it. This is a known follow-up.
 - Other tools (reads, searches, `ls`, `cargo test`) make no snap.
