@@ -181,13 +181,16 @@ fn crlf_bytes_under_text_auto_come_back_exact_and_checked() {
 #[test]
 fn names_with_non_ascii_and_emoji_come_back_exact() {
     let r = Repo::new();
-    r.write(".gitattributes", "* text=auto eol=lf\n");
+    // The ident file makes git apply change the bytes, so only a raw write restores them.
+    r.write(".gitattributes", "* text=auto eol=lf\nident-*.txt ident\n");
     r.git(&["add", "-A"]);
     r.git(&["commit", "-q", "-m", "attrs"]);
     let names = ["\u{0645}\u{0644}\u{0641}.txt", "emoji-\u{1F600}.txt"];
+    let ident = "ident-\u{0645}.txt";
     for n in names {
         r.write(n, "a\r\nb\r\n");
     }
+    r.write(ident, "$Id: stale $\n");
     let out = r.snap(&["--task", "uni"]);
     let msg = r.git(&["log", "-1", "--format=%B", &field(&out, "sha")]);
     for n in names {
@@ -198,7 +201,13 @@ fn names_with_non_ascii_and_emoji_come_back_exact() {
             "{msg}"
         );
     }
-    for n in names {
+    assert!(
+        msg.contains(&format!(
+            "Monk-Sha256: 0bbd78f6573563b06e85e0e8b2912703322751c441c8e31d521977b3cb70a00d {ident}\n"
+        )),
+        "{msg}"
+    );
+    for n in names.iter().copied().chain([ident]) {
         fs::remove_file(r.dir().join(n)).unwrap();
     }
     let o = r.monk(&["restore", &field(&out, "ref")]);
@@ -206,6 +215,7 @@ fn names_with_non_ascii_and_emoji_come_back_exact() {
     for n in names {
         assert_eq!(fs::read(r.dir().join(n)).unwrap(), b"a\r\nb\r\n", "{n}");
     }
+    assert_eq!(fs::read_to_string(r.dir().join(ident)).unwrap(), "$Id: stale $\n", "{ident}");
     assert!(String::from_utf8_lossy(&o.stdout).contains("\"verified\":true"), "{}", String::from_utf8_lossy(&o.stdout));
 }
 
