@@ -56,6 +56,30 @@ fn one_snap_checks_at_most_fifty_scan_folders() {
     assert!(left >= 70, "the sweep checked more than 50 entries: {left} left of 120");
 }
 
+#[cfg(unix)]
+#[test]
+fn live_folders_do_not_hide_dead_ones_over_snaps() {
+    let r = Repo::new();
+    r.write("a.txt", "two\n");
+    let tmp = r.0.join("tmp");
+    // 480 folders of pid 1 (alive, EPERM for a normal user) and 20 of a dead pid.
+    for i in 0..480 {
+        fs::create_dir_all(tmp.join(format!("monk-1-{i}"))).unwrap();
+    }
+    for i in 0..20 {
+        fs::create_dir_all(tmp.join(format!("monk-{}-1", 4_000_001 + i))).unwrap();
+    }
+
+    for _ in 0..40 {
+        let o = snap_out(&r);
+        assert!(o.status.success(), "snap: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(scan_folders(&tmp), 480, "every dead folder is gone, every pid-1 folder stays");
+    for i in 0..480 {
+        assert!(tmp.join(format!("monk-1-{i}")).exists(), "pid-1 folder {i} stays");
+    }
+}
+
 #[test]
 fn a_repeat_snap_of_an_unborn_repo_makes_no_new_ref() {
     let r = Repo(std::env::temp_dir().join(format!("monk-unborn-{}", std::process::id())));
