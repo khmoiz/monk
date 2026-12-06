@@ -37,6 +37,9 @@ fn hook_env(r: &Repo, json: &str, extra: &[(&str, &str)]) -> Output {
     let mut c = Command::new(BIN);
     c.arg("hook").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     common::env(&mut c, &r.0);
+    // Snap limit: 30 s by default (the maximum). Parallel tests load the machine, so the 2 s default
+    // made snaps time out at random. Tests that check the limit pass their own value in `extra`.
+    c.env("MONK_HOOK_TIMEOUT_SECS", "30");
     c.envs(extra.iter().copied());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
@@ -245,7 +248,15 @@ fn a_snap_over_two_seconds_is_stopped_and_logged() {
     let tmp = r.0.join("tmp");
     fs::create_dir_all(&tmp).unwrap();
     let start = Instant::now();
-    let o = hook_env(&r, &json, &[("MONK_GITLEAKS", fake.to_str().unwrap()), ("TMPDIR", tmp.to_str().unwrap())]);
+    let o = hook_env(
+        &r,
+        &json,
+        &[
+            ("MONK_GITLEAKS", fake.to_str().unwrap()),
+            ("TMPDIR", tmp.to_str().unwrap()),
+            ("MONK_HOOK_TIMEOUT_SECS", "2"),
+        ],
+    );
     assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     assert_quiet(&o);
     let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
