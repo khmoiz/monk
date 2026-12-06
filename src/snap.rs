@@ -25,6 +25,9 @@ pub struct Snap {
     pub files: usize,
     pub skipped: Vec<(String, &'static str)>,
     pub git_state: String,
+    /// `stored`, `skipped` (with `index_reason`) or `none` (no HEAD, or the index could not be read).
+    pub index: &'static str,
+    pub index_reason: Option<&'static str>,
 }
 
 /// Keeps `[A-Za-z0-9_-]` and writes each other byte as `%XX`.
@@ -119,6 +122,19 @@ fn commit_tree(top: &Path, tree: &str, parents: &[&str], msg: &str) -> Result<St
         c.env(format!("GIT_AUTHOR_{k}"), v).env(format!("GIT_COMMITTER_{k}"), v);
     }
     Ok(String::from_utf8_lossy(&run_in(c, Some(msg.as_bytes()))?).trim().to_string())
+}
+
+/// The bytes that a snapshot would store for a working file: a symlink's target text, or a regular file's
+/// content. None for anything else, or when the file is missing.
+fn working_bytes(p: &Path) -> Option<Vec<u8>> {
+    let m = fs::symlink_metadata(p).ok()?;
+    if m.file_type().is_symlink() {
+        Some(fs::read_link(p).ok()?.to_string_lossy().into_owned().into_bytes())
+    } else if m.is_file() {
+        fs::read(p).ok()
+    } else {
+        None
+    }
 }
 
 /// The branch name, also during a rebase. Else `detached`.
@@ -292,7 +308,62 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
     // never gets stored through the index. None when it cannot be written (for example, during a
     // conflicted merge).
     let dropped: Vec<String> = skipped.iter().map(|(f, _)| f.clone()).collect();
-    let staged = index_tree(top, &tmp.dir, &dropped);
+    let mut staged = index_tree(top, &tmp.dir, &dropped);
+    // Staged content gets the same scan as the working files. A staged blob that differs from its
+    // working file is written to a folder and scanned. Any finding, or an unsafe name, keeps the index out.
+    let mut index_reason: Option<&'static str> = None;
+    if staged.is_some() {
+        let mut lc = git(top);
+        lc.env("GIT_INDEX_FILE", tmp.dir.join("index.copy")).args(["ls-files", "-s", "-z"]);
+        let listing = run(lc)?;
+        let staged_dir = tmp.dir.join("staged");
+        let mut differ: Vec<String> = Vec::new();
+        for ent in split0(&listing) {
+            let Some((meta, path)) = ent.split_once('\t') else { continue };
+            let f: Vec<&str> = meta.split(' ').collect();
+            if f.len() != 3 || f[2] != "0" || !matches!(f[0], "100644" | "100755" | "120000") {
+                continue;
+            }
+            let unsafe_name = path.chars().any(char::is_control)
+                || path.starts_with('/')
+                || path.contains('\\')
+                || path.split('/').any(|c| c.is_empty() || c == "." || c == "..");
+            if unsafe_name {
+                index_reason = Some("unsafe name");
+                continue;
+            }
+            let mut bc = git(top);
+            bc.args(["cat-file", "blob", f[1]]);
+            let blob = run(bc)?;
+            if working_bytes(&top.join(path)).as_deref() == Some(blob.as_slice()) {
+                continue;
+            }
+            let dst = staged_dir.join(path);
+            if let Some(d) = dst.parent() {
+                fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            fs::write(&dst, &blob).map_err(|e| e.to_string())?;
+            differ.push(path.to_string());
+        }
+        if !differ.is_empty() {
+            match scan(&staged_dir, &tmp.dir)? {
+                Some(found) => {
+                    // Fail closed: any finding keeps the index out, even one that names no staged file.
+                    if !found.is_empty() {
+                        index_reason = Some("secret");
+                    }
+                    for f in differ.iter().filter(|f| found.contains(*f)) {
+                        skipped.push((f.clone(), "secret (staged)"));
+                    }
+                }
+                None if o.allow_no_scan => {}
+                None => return Err("gitleaks is not installed. Install it, or give --allow-no-scan".into()),
+            }
+        }
+        if index_reason.is_some() {
+            staged = None;
+        }
+    }
 
     // Unchanged: the tree and the staged state equal the newest ref of this task. No ref is made.
     let prefix = format!("refs/monk/{}/", encode_task(&task));
@@ -341,6 +412,13 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
         (Some(s), Some(h)) => Some(commit_tree(top, s, &[h.as_str()], "monk index\n")?),
         _ => None,
     };
+    let index = if index_commit.is_some() {
+        "stored"
+    } else if index_reason.is_some() {
+        "skipped"
+    } else {
+        "none"
+    };
     let mut parents: Vec<&str> = head.iter().map(String::as_str).collect();
     parents.extend(index_commit.iter().map(String::as_str));
     let sha = commit_tree(top, &tree, &parents, &msg)?;
@@ -354,7 +432,15 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
         c.args(["update-ref", &r, &sha, ""]);
         match run(c) {
             Ok(_) => {
-                return Ok(Outcome::Made(Snap { r#ref: r, sha, files: counted, skipped, git_state: state.into() }));
+                return Ok(Outcome::Made(Snap {
+                    r#ref: r,
+                    sha,
+                    files: counted,
+                    skipped,
+                    git_state: state.into(),
+                    index,
+                    index_reason,
+                }));
             }
             Err(e) => err = e,
         }
@@ -390,13 +476,15 @@ pub fn plain(o: &Outcome) -> String {
 fn json_snap(s: &Snap) -> String {
     let sk: Vec<String> =
         s.skipped.iter().map(|(f, why)| format!("{{\"path\":{},\"reason\":{}}}", js(f), js(why))).collect();
+    let reason = s.index_reason.map_or(String::new(), |r| format!(",\"index_skipped_reason\":{}", js(r)));
     format!(
-        "{{\"ref\":{},\"sha\":{},\"files\":{},\"skipped\":[{}],\"git_state\":{}}}",
+        "{{\"ref\":{},\"sha\":{},\"files\":{},\"skipped\":[{}],\"git_state\":{},\"index\":{}{reason}}}",
         js(&s.r#ref),
         js(&s.sha),
         s.files,
         sk.join(","),
-        js(&s.git_state)
+        js(&s.git_state),
+        js(s.index)
     )
 }
 

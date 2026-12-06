@@ -318,3 +318,47 @@ fn stage_then_snap_again_makes_a_new_ref_with_the_new_index() {
     assert_eq!(field(&out, "ref"), "refs/monk/ix2/2", "{out}");
     assert_eq!(r.git(&["show", "refs/monk/ix2/2^2:a.txt"]), "edit\n", "the staged state is the second parent");
 }
+
+/// A GitHub-token shaped string made at run time from the clock, so no fixed key sits in the source.
+fn generated_token() -> String {
+    const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 | 1;
+    let mut s = String::from("ghp_");
+    for _ in 0..36 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.push(ALPHA[(x % ALPHA.len() as u64) as usize] as char);
+    }
+    s
+}
+
+#[test]
+fn a_secret_staged_then_removed_from_disk_keeps_the_index_out() {
+    if Command::new("gitleaks").arg("version").output().is_err() {
+        assert!(
+            std::env::var("MONK_REQUIRE_GITLEAKS").is_err(),
+            "MONK_REQUIRE_GITLEAKS is set and gitleaks is missing"
+        );
+        eprintln!("gitleaks is not installed: test skipped");
+        return;
+    }
+    let r = Repo::new();
+    let token = generated_token();
+    r.write("keys.txt", &format!("token = {token}\n"));
+    r.git(&["add", "keys.txt"]);
+    let blob = r.git(&["rev-parse", ":keys.txt"]).trim().to_string();
+    // The working file loses the token. Only the index still holds it.
+    r.write("keys.txt", "gone\n");
+    let o = r.run(BIN, &["snap", "--task", "sec"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(out.contains("\"index\":\"skipped\"") && out.contains("\"index_skipped_reason\":\"secret\""), "{out}");
+    assert!(out.contains("{\"path\":\"keys.txt\",\"reason\":\"secret (staged)\"}"), "{out}");
+    let rf = field(&out, "ref");
+    let parent2 = r.run("git", &["rev-parse", "-q", "--verify", &format!("{rf}^2")]);
+    assert!(!parent2.status.success(), "no index parent for this snapshot");
+    let reach = r.git(&["rev-list", "--objects", "--glob=refs/monk/*"]);
+    assert!(!reach.contains(&blob), "the token blob is reachable from refs/monk");
+    assert!(!reach.contains(&blob[..12]), "the token blob is reachable from refs/monk");
+}
