@@ -121,6 +121,14 @@ fn each_risky_command_snaps() {
         "echo x >> f.txt",
         "echo hi | tee f.txt",
         "sed -i 's/a/b/' a.txt",
+        "perl -pi -e 's/a/b/' a.txt",
+        "perl -i.bak -ne 'print' a.txt",
+        "find . -name a.txt -delete",
+        "python3 -c 'open(\"a.txt\", \"w\")'",
+        "python -c 'print(1)'",
+        "node -e 'require(\"fs\")'",
+        "ruby -e 'puts 1'",
+        "git commit --amend -m fixed",
         r#"echo "quoted" > f.txt"#,
     ];
     for (i, cmd) in cmds.iter().enumerate() {
@@ -263,4 +271,64 @@ fn hook_then_overwrite_then_restore_gives_the_old_bytes_back() {
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(fs::read_to_string(r.dir().join("a.txt")).unwrap(), "old work\n");
     assert!(String::from_utf8_lossy(&o.stdout).contains("\"verified\":true"), "not hash-checked");
+}
+
+/// A payload with 100,000 nested arrays. The hook must not recurse into it: exit 0, empty stdout, fast.
+#[test]
+fn a_deeply_nested_payload_exits_zero_quickly() {
+    let r = Repo::new();
+    let nested = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    let start = std::time::Instant::now();
+    let o = hook(&r, &nested);
+    assert!(start.elapsed().as_secs() < 1, "took {:?}", start.elapsed());
+    assert_quiet(&o);
+    // No repo is known from a bad payload, so the one log line goes to stderr.
+    assert!(err(&o).contains("error=bad-json"), "{}", err(&o));
+}
+
+/// `cd ~/x` expands from HOME. `cd -` and a missing dir fall back to the payload cwd.
+#[test]
+fn cd_expands_home_and_falls_back_to_cwd() {
+    let r = Repo::new();
+    let outside = r.0.display().to_string();
+    let home = cwd(&r);
+    fs::create_dir_all(r.dir().join("sub")).unwrap();
+    let env = [("HOME", home.as_str())];
+    r.write("a.txt", "home\n");
+    let json = hermes("terminal", &obj("command", "cd ~/sub && rm a.txt"), &outside);
+    assert_quiet(&hook_env(&r, &json, &env));
+    assert_eq!(refs(&r), 1, "cd ~/sub expands from HOME");
+    // `cd -` with a cwd outside any repo: nothing to snap.
+    r.write("a.txt", "dash\n");
+    assert_quiet(&hook(&r, &hermes("terminal", &obj("command", "cd - && rm a.txt"), &outside)));
+    assert_eq!(refs(&r), 1, "cd - falls back to the cwd, which is outside");
+    // `cd -` with a cwd in the repo: the snap goes to that cwd.
+    assert_quiet(&hook(&r, &hermes("terminal", &obj("command", "cd - && rm a.txt"), &cwd(&r))));
+    assert_eq!(refs(&r), 2, "cd - falls back to the repo cwd");
+    // A missing dir falls back to the cwd too.
+    r.write("a.txt", "missing\n");
+    let missing = format!("cd {}/no-such-dir && rm a.txt", outside);
+    assert_quiet(&hook(&r, &hermes("terminal", &obj("command", &missing), &cwd(&r))));
+    assert_eq!(refs(&r), 3, "a missing dir falls back to the cwd");
+}
+
+/// `MONK_HOOK_TIMEOUT_SECS=1` stops a slow snap after about 1 s, not 2 s.
+#[cfg(all(unix, feature = "test-hooks"))] // The fake gitleaks is a shell script. Only test-hooks builds read MONK_GITLEAKS.
+#[test]
+fn the_timeout_variable_sets_the_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+    let r = Repo::new();
+    r.write("a.txt", "slow\n");
+    let fake = r.0.join("slow-gitleaks");
+    fs::write(&fake, "#!/bin/sh\nsleep 8\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let json = hermes("write_file", &obj("path", &path(&r, "a.txt")), &cwd(&r));
+    let start = Instant::now();
+    let o = hook_env(&r, &json, &[("MONK_GITLEAKS", fake.to_str().unwrap()), ("MONK_HOOK_TIMEOUT_SECS", "1")]);
+    let took = start.elapsed();
+    assert_quiet(&o);
+    assert!(took.as_millis() < 2500, "took {took:?}");
+    let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
+    assert!(log.contains("error=timeout"), "{log}");
 }

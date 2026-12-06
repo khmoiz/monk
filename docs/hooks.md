@@ -8,6 +8,7 @@ Prerequisites:
 
 - `monk` on your PATH. Build with `cargo install --path .` in the monk repo.
 - gitleaks on your PATH. The hook needs gitleaks. Without it, the hook logs `snap-failed` and snaps nothing.
+- Time limit: the snap stops after 2 seconds by default, and it logs `timeout`. gitleaks on about 2,000 changed files can take over 2 seconds. Set `MONK_HOOK_TIMEOUT_SECS` to a whole number from 1 to 30 (for example `MONK_HOOK_TIMEOUT_SECS=10`) to raise the limit. Any other value gives 2 seconds.
 
 ## Hermes
 
@@ -51,7 +52,10 @@ Claude Code reads hooks from `settings.json`: the user file `~/.claude/settings.
 ## What gets snapped
 
 - Write tools: `write_file`, `patch`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`.
-- Shell tools with a risky command: `terminal`, `Bash`. Risky means an output redirect (not `2>&1` or `>/dev/null`), `rm`, `mv`, `cp`, `tee`, `dd`, `truncate`, `shred`, `unlink`, `rsync`, `install`, `ln`, `sed -i`, or a git command that can drop work (`checkout`, `restore`, `reset`, `clean`, `switch`, `rebase`, `merge`, `pull`, `stash`, `revert`, `cherry-pick`, `apply`, `am`).
+- Shell tools with a risky command: `terminal`, `Bash`. Risky means an output redirect (not `2>&1` or `>/dev/null`), `rm`, `mv`, `cp`, `tee`, `dd`, `truncate`, `shred`, `unlink`, `rsync`, `install`, `ln`, `sed -i`, `perl -i` (any flag with `i`, such as `-pi`), `find ... -delete`, an inline script (`python -c`, `python3 -c`, `node -e`, `ruby -e`), `git commit --amend`, or a git command that can drop work (`checkout`, `restore`, `reset`, `clean`, `switch`, `rebase`, `merge`, `pull`, `stash`, `revert`, `cherry-pick`, `apply`, `am`).
+- `git branch -D` is not risky. monk saves the working tree, not branches, so a deleted branch is not in a snapshot.
+- A `cd` folder comes from `~` or `~/x` (expanded from HOME). `cd -` and a folder that does not exist fall back to the payload `cwd`.
+- Two hooks that run at once on one state can make two refs for it. This is a known follow-up.
 - Other tools (reads, searches, `ls`, `cargo test`) make no snap.
 
 Each snap is `monk snap --event pre-write --session=<session_id>` in the repo. The task is the branch name. A clean tree or an unchanged tree makes no ref.

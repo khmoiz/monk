@@ -22,8 +22,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Time limit for the snap (issue #13, item 4).
-const LIMIT: Duration = Duration::from_secs(2);
+use serde_json::Value;
+
+/// Default time limit for the snap (issue #13, item 4). `MONK_HOOK_TIMEOUT_SECS` can raise it up to 30.
+const LIMIT_SECS: u64 = 2;
 /// Stdin cap. A larger payload is read up to the cap, then fails as bad JSON.
 const MAX_INPUT: u64 = 64 * 1024 * 1024;
 const WRITE_TOOLS: &[&str] = &["write_file", "patch", "Write", "Edit", "MultiEdit", "NotebookEdit"];
@@ -46,6 +48,15 @@ const GIT_RISKY: &[&str] = &[
     "apply",
     "am",
 ];
+
+/// The snap time limit: `MONK_HOOK_TIMEOUT_SECS` when it is a whole number from 1 to 30, else 2 s.
+fn limit() -> Duration {
+    Duration::from_secs(parse_limit(std::env::var("MONK_HOOK_TIMEOUT_SECS").ok().as_deref()))
+}
+
+fn parse_limit(v: Option<&str>) -> u64 {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| (1..=30).contains(n)).unwrap_or(LIMIT_SECS)
+}
 
 /// A failure: the tool, the event and an error kind. Only these go to the log.
 struct Fail {
@@ -78,32 +89,34 @@ pub fn run() -> ExitCode {
 /// Decides, and snaps the repo of the target when the call is a write or a risky command.
 /// `repo` is set as soon as the repo is known, so a failure can be logged there.
 fn process(input: &str, repo: &mut Option<PathBuf>) -> Result<(), Fail> {
-    let j = parse(input).ok_or_else(|| fail("-", "-", "bad-json"))?;
-    let tool = j.text("tool_name").unwrap_or("-");
-    let event = j.text("hook_event_name").unwrap_or("-");
+    let j: Value = serde_json::from_str(input).map_err(|_| fail("-", "-", "bad-json"))?;
+    let tool = text(&j, "tool_name").unwrap_or("-");
+    let event = text(&j, "hook_event_name").unwrap_or("-");
     let err = |kind| fail(tool, event, kind);
     let is_write = WRITE_TOOLS.contains(&tool);
     if !is_write && !SHELL_TOOLS.contains(&tool) {
         return Ok(());
     }
-    let inp = j.get("tool_input");
-    let cwd = match j.text("cwd") {
+    let inp = j.get("tool_input").unwrap_or(&Value::Null);
+    let cwd = match text(&j, "cwd") {
         Some(c) => PathBuf::from(c),
         None => std::env::current_dir().map_err(|_| err("no-cwd"))?,
     };
     let target = if is_write {
-        let Some(p) = inp.text("file_path").or_else(|| inp.text("path")).or_else(|| inp.text("notebook_path")) else {
+        let Some(p) = text(inp, "file_path").or_else(|| text(inp, "path")).or_else(|| text(inp, "notebook_path"))
+        else {
             return Ok(());
         };
         cwd.join(p).parent().map(Path::to_path_buf).unwrap_or(cwd)
     } else {
-        let cmd = inp.text("command").unwrap_or("");
+        let cmd = text(inp, "command").unwrap_or("");
         if !risky(cmd) {
             return Ok(());
         }
-        let dir_arg = inp.text("workdir").map(str::to_string).or_else(|| cd_prefix(cmd));
-        match dir_arg {
-            Some(d) => cwd.join(d),
+        // A folder that does not resolve (`cd -`, `cd $X`, a missing dir) falls back to the payload cwd.
+        let dir_arg = text(inp, "workdir").map(str::to_string).or_else(|| cd_prefix(cmd));
+        match dir_arg.and_then(|d| expand_home(&d)).map(|d| cwd.join(d)).filter(|p| p.is_dir()) {
+            Some(p) => p,
             None => cwd,
         }
     };
@@ -113,10 +126,10 @@ fn process(input: &str, repo: &mut Option<PathBuf>) -> Result<(), Fail> {
         return Ok(());
     };
     *repo = Some(top.clone());
-    snap(&top, j.text("session_id")).map_err(err)
+    snap(&top, text(&j, "session_id")).map_err(err)
 }
 
-/// Runs `monk snap` in the repo with a 2 s limit. Its output goes to null: the hook prints nothing.
+/// Runs `monk snap` in the repo with the time limit. Its output goes to null: the hook prints nothing.
 /// Like a plain snap, it needs gitleaks, and it gives no `--allow-no-scan`.
 fn snap(top: &Path, session: Option<&str>) -> Result<(), &'static str> {
     let exe = std::env::current_exe().map_err(|_| "spawn")?;
@@ -129,10 +142,11 @@ fn snap(top: &Path, session: Option<&str>) -> Result<(), &'static str> {
     let mut child = c.spawn().map_err(|_| "spawn")?;
     let pid = child.id();
     let start = Instant::now();
+    let lim = limit();
     loop {
         match child.try_wait() {
             Ok(Some(st)) => return if st.success() { Ok(()) } else { Err("snap-failed") },
-            Ok(None) if start.elapsed() < LIMIT => thread::sleep(Duration::from_millis(10)),
+            Ok(None) if start.elapsed() < lim => thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -186,9 +200,22 @@ pub fn risky(cmd: &str) -> bool {
         if base == "sed" && words[i + 1..].iter().any(|a| a.starts_with("-i")) {
             return true;
         }
+        // perl -i, -pi, -ni: an in-place edit. Any flag with an `i` is risky, so the list stays wide.
+        if base == "perl" && words[i + 1..].iter().any(|a| a.starts_with('-') && a.contains('i')) {
+            return true;
+        }
+        if base == "find" && words[i + 1..].contains(&"-delete") {
+            return true;
+        }
+        // An inline script can write any file.
+        if matches!(base, "python" | "python3" | "node" | "ruby")
+            && words[i + 1..].iter().any(|a| *a == "-c" || *a == "-e")
+        {
+            return true;
+        }
         if base == "git" {
             git = true;
-        } else if git && GIT_RISKY.contains(w) {
+        } else if git && (GIT_RISKY.contains(w) || *w == "--amend") {
             return true;
         }
     }
@@ -201,6 +228,22 @@ fn redirect(cmd: &str) -> bool {
         let dup = rest.strip_prefix('&').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit() || c == '-'));
         !dup && !rest.starts_with("/dev/null")
     })
+}
+
+/// Expands `~` and `~/x` from HOME. `-` (the previous dir) is not known, so it gives None.
+fn expand_home(d: &str) -> Option<String> {
+    if d == "-" {
+        return None;
+    }
+    if d == "~" || d.starts_with("~/") {
+        return Some(format!("{}{}", std::env::var("HOME").ok()?, &d[1..]));
+    }
+    Some(d.to_string())
+}
+
+/// A string field of a JSON object, or None.
+fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k)?.as_str()
 }
 
 /// The dir of a leading `cd <dir> &&` (or `;`), if the command starts with one.
@@ -264,156 +307,17 @@ fn clean(s: &str) -> String {
     }
 }
 
-/// The JSON value kinds the hook reads. Arrays and numbers are parsed and skipped.
-#[derive(Debug)]
-enum Json {
-    Null,
-    Bool,
-    Num,
-    Str(String),
-    List,
-    Obj(Vec<(String, Json)>),
-}
+#[cfg(test)]
+mod tests {
+    use super::{parse_limit, LIMIT_SECS};
 
-static NULL: Json = Json::Null;
-
-impl Json {
-    fn get(&self, k: &str) -> &Json {
-        match self {
-            Json::Obj(v) => v.iter().find(|(n, _)| n == k).map_or(&NULL, |(_, j)| j),
-            _ => &NULL,
-        }
-    }
-    fn text(&self, k: &str) -> Option<&str> {
-        match self.get(k) {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-}
-
-/// Parses one JSON value. A trailing non-space byte makes it fail. The hook is lenient on escapes.
-fn parse(s: &str) -> Option<Json> {
-    let mut p = P { b: s.as_bytes(), i: 0 };
-    let v = p.value()?;
-    p.ws();
-    (p.i == p.b.len()).then_some(v)
-}
-
-struct P<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
-impl P<'_> {
-    fn ws(&mut self) {
-        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.i += 1;
-        }
-    }
-    fn eat(&mut self, c: u8) -> Option<()> {
-        self.ws();
-        (self.b.get(self.i) == Some(&c)).then(|| self.i += 1)
-    }
-    fn word(&mut self, w: &[u8], v: Json) -> Option<Json> {
-        self.b[self.i..].starts_with(w).then(|| {
-            self.i += w.len();
-            v
-        })
-    }
-    fn value(&mut self) -> Option<Json> {
-        self.ws();
-        match *self.b.get(self.i)? {
-            b'{' => {
-                self.i += 1;
-                let mut kv = Vec::new();
-                if self.eat(b'}').is_none() {
-                    loop {
-                        let k = self.string()?;
-                        self.eat(b':')?;
-                        kv.push((k, self.value()?));
-                        if self.eat(b',').is_none() {
-                            self.eat(b'}')?;
-                            break;
-                        }
-                    }
-                }
-                Some(Json::Obj(kv))
-            }
-            b'[' => {
-                self.i += 1;
-                if self.eat(b']').is_none() {
-                    loop {
-                        self.value()?;
-                        if self.eat(b',').is_none() {
-                            self.eat(b']')?;
-                            break;
-                        }
-                    }
-                }
-                Some(Json::List)
-            }
-            b'"' => self.string().map(Json::Str),
-            b't' => self.word(b"true", Json::Bool),
-            b'f' => self.word(b"false", Json::Bool),
-            b'n' => self.word(b"null", Json::Null),
-            _ => self.number(),
-        }
-    }
-    fn number(&mut self) -> Option<Json> {
-        let s = self.i;
-        while matches!(self.b.get(self.i), Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')) {
-            self.i += 1;
-        }
-        (self.i > s).then_some(Json::Num)
-    }
-    fn hex4(&mut self) -> Option<u32> {
-        let h = self.b.get(self.i..self.i + 4)?;
-        self.i += 4;
-        u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()
-    }
-    fn string(&mut self) -> Option<String> {
-        self.eat(b'"')?;
-        let mut out = String::new();
-        loop {
-            let c = *self.b.get(self.i)?;
-            self.i += 1;
-            match c {
-                b'"' => return Some(out),
-                b'\\' => {
-                    let e = *self.b.get(self.i)?;
-                    self.i += 1;
-                    match e {
-                        b'n' => out.push('\n'),
-                        b't' => out.push('\t'),
-                        b'r' => out.push('\r'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'u' => {
-                            let hi = self.hex4()?;
-                            let ch = if (0xD800..0xDC00).contains(&hi)
-                                && self.b.get(self.i..self.i + 2) == Some(&b"\\u"[..])
-                            {
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                char::from_u32(0x10000 + ((hi - 0xD800) << 10) + lo.saturating_sub(0xDC00))
-                            } else {
-                                char::from_u32(hi)
-                            };
-                            out.push(ch.unwrap_or('\u{FFFD}'));
-                        }
-                        other => out.push(other as char),
-                    }
-                }
-                _ => {
-                    // The input is UTF-8. Copy the whole multi-byte character at once.
-                    let start = self.i - 1;
-                    while matches!(self.b.get(self.i), Some(0x80..=0xBF)) {
-                        self.i += 1;
-                    }
-                    out.push_str(std::str::from_utf8(&self.b[start..self.i]).ok()?);
-                }
-            }
+    #[test]
+    fn timeout_variable_takes_a_whole_number_from_1_to_30() {
+        assert_eq!(parse_limit(None), LIMIT_SECS);
+        assert_eq!(parse_limit(Some("1")), 1);
+        assert_eq!(parse_limit(Some(" 30 ")), 30);
+        for bad in ["0", "31", "-3", "2.5", "abc", ""] {
+            assert_eq!(parse_limit(Some(bad)), LIMIT_SECS, "{bad:?}");
         }
     }
 }

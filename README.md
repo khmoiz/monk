@@ -90,6 +90,7 @@ What it does:
 - It snaps on the shell tools `terminal` (Hermes) and `Bash` (Claude Code) when the command is risky. A risky command has one of these:
   - an output redirect, except `2>&1` and `>/dev/null`.
   - `rm`, `mv`, `cp`, `tee`, `dd`, `truncate`, `shred`, `unlink`, `rsync`, `install`, `ln` or `sed -i`.
+  - `perl -i` (any flag with `i`), `find ... -delete`, an inline script (`python -c`, `python3 -c`, `node -e`, `ruby -e`), or `git commit --amend`.
   - a git command that can drop work: `checkout`, `restore`, `reset`, `clean`, `switch`, `rebase`, `merge`, `pull`, `stash`, `revert`, `cherry-pick`, `apply` or `am`.
 
   The match is plain text. No model call.
