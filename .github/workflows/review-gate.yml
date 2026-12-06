@@ -1,0 +1,37 @@
+name: review-gate
+
+# Merge gate caller. Calls khmoiz/software-factory reusable-review-gate.yml. Event driven: no schedule.
+# Caller copy: copy to .github/workflows/review-gate.yml. adopt.py replaces the zero sha with the factory main sha.
+# The required status context is `review-gate` (a commit status on the PR head), not a check run.
+# Fork PRs: the pull_request token is read-only, so the status lands on the next trusted comment.
+# Any comment (for example `Orchestrator: recheck`) reruns the gate.
+# The orchestrator merges only with: gate.py <pr> ... && gh pr merge.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: write
+
+concurrency:
+  group: review-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false  # the gate takes seconds; queue runs so the status never shows cancelled
+
+jobs:
+  gate:
+    # Comments on PRs only, and never from bots.
+    if: >-
+      (github.event_name != 'issue_comment' ||
+       (github.event.issue.pull_request && github.event.comment.user.type != 'Bot'))
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: write
+    uses: khmoiz/software-factory/.github/workflows/reusable-review-gate.yml@5e76a050914b6a09cb548ae0f3ffdf03be039ecc  # v0.11.1

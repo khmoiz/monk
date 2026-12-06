@@ -1,0 +1,18 @@
+# Caller template. adopt.py replaces the zero sha with the software-factory main sha at adopt time.
+name: scorecard
+
+on:
+  push:
+    branches: [main]
+  branch_protection_rule:
+
+permissions:
+  contents: read
+
+jobs:
+  scorecard:
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    uses: khmoiz/software-factory/.github/workflows/reusable-scorecard.yml@5e76a050914b6a09cb548ae0f3ffdf03be039ecc  # v0.11.1

@@ -1,0 +1,13 @@
+# Copy to .github/dependabot.yml in the repo.
+# Dependabot opens one PR per action bump. It moves the sha pin and keeps the "# vX" comment.
+# adopt.py keeps a [lang] block only for the --lang values it receives, and drops the markers.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
