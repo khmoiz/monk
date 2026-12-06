@@ -150,6 +150,11 @@ fn files_over_the_cap_are_skipped_and_named() {
 #[test]
 fn a_file_with_a_fake_key_is_skipped_and_named() {
     if Command::new("gitleaks").arg("version").output().is_err() {
+        // CI sets MONK_REQUIRE_GITLEAKS=1, so a missing gitleaks fails there.
+        assert!(
+            std::env::var("MONK_REQUIRE_GITLEAKS").is_err(),
+            "MONK_REQUIRE_GITLEAKS is set and gitleaks is missing"
+        );
         eprintln!("gitleaks is not installed: test skipped");
         return;
     }
@@ -166,6 +171,7 @@ fn a_file_with_a_fake_key_is_skipped_and_named() {
     let files = r.git(&["ls-tree", "-r", "--name-only", &sha]);
     assert!(!files.contains("conf.txt") && files.contains("ok.txt"), "{files}");
     assert!(r.git(&["log", "-1", "--format=%B", &sha]).contains("Monk-Skipped: conf.txt (secret)"));
+    eprintln!("fake-key test ran with gitleaks: conf.txt skipped as secret");
 }
 
 #[cfg(unix)] // PATH without gitleaks: /usr/bin and /bin hold git on the Linux and macOS runners.
