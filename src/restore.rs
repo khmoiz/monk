@@ -9,8 +9,8 @@ pub enum Fail {
     Refused(String),
     /// The apply stopped with conflict markers in these files.
     Conflict(Vec<String>),
-    /// The files were written, but these do not match the sha256 sums of the snapshot.
-    Mismatch(Vec<String>),
+    /// The files were written, but some do not match the sha256 sums of the snapshot.
+    Mismatch(Mismatch),
     Error(String),
 }
 
@@ -24,8 +24,41 @@ pub struct Done {
     pub sha: String,
     pub dir: PathBuf,
     pub files: Vec<String>,
-    /// True only when every written file matched its sha256 sum (raw snapshots only).
+    /// Written regular files that have no Monk-Sha256 line.
+    pub unchecked: Vec<String>,
+    /// True only when every written regular file had a sum and matched it.
     pub verified: bool,
+}
+
+pub struct Mismatch {
+    pub sha: String,
+    pub dir: PathBuf,
+    /// Every file that restore wrote.
+    pub written: Vec<String>,
+    /// The written files whose bytes differ from the snapshot sums.
+    pub bad: Vec<String>,
+}
+
+impl Mismatch {
+    pub fn json(&self) -> String {
+        let w: Vec<String> = self.written.iter().map(|f| js(f)).collect();
+        let b: Vec<String> = self.bad.iter().map(|f| js(f)).collect();
+        format!(
+            "{{\"sha\":{},\"dir\":{},\"files\":[{}],\"verified\":false,\"mismatch\":[{}]}}",
+            js(&self.sha),
+            js(&self.dir.to_string_lossy()),
+            w.join(","),
+            b.join(",")
+        )
+    }
+
+    pub fn message(&self) -> String {
+        format!(
+            "written bytes differ from the snapshot sha256 for: {}. Written files: {}. They stay in the tree as changes. Run git checkout -- <paths>, then run monk restore again",
+            self.bad.join(", "),
+            self.written.join(", ")
+        )
+    }
 }
 
 /// The sha256 sums of a Monk-Raw snapshot, as (path, hex). None for an older snapshot.
@@ -45,26 +78,85 @@ fn raw_sums(top: &Path, sha: &str) -> Result<Option<Vec<(String, String)>>, Stri
     Ok(Some(sums))
 }
 
-/// Writes each snapshot file's blob bytes straight to disk, so no attribute, filter or `apply`
-/// conversion (ident, eol) changes them. Only Monk-Raw snapshots pass `sums`. Skips `skip`.
-fn write_raw(
-    dir: &Path,
-    sha: &str,
-    sums: Option<&[(String, String)]>,
-    files: &[String],
-    skip: &[String],
-) -> Result<(), String> {
+/// The mode of `path` in the snapshot tree, or None when it is not there.
+fn snapshot_mode(top: &Path, sha: &str, path: &str) -> Result<Option<String>, String> {
+    let mut c = git(top);
+    c.args(["ls-tree", "-z", sha, "--", path]);
+    let out = run(c)?;
+    Ok(split0(&out).first().and_then(|e| e.split(' ').next()).map(str::to_string))
+}
+
+/// Writes `bytes` to `dir/rel`. Refuses any path that could leave the tree.
+/// Never writes through a link: each parent is checked with symlink_metadata, a link at the
+/// target is removed first, and a new file is created with O_EXCL (create_new), which never
+/// follows a link. A plain file is opened for write with the same symlink_metadata check just before.
+/// A check and its open are two calls, so a process that swaps a parent in between can still race.
+fn safe_write(dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
+    let refused = |why: &str| format!("refusing to write {rel:?}: {why}");
+    if rel.is_empty() || rel.contains('\\') || rel.contains(':') || rel.starts_with('/') {
+        return Err(refused("not a relative path inside the tree"));
+    }
+    let comps: Vec<&str> = rel.split('/').collect();
+    if comps.iter().any(|c| c.is_empty() || *c == "." || *c == ".." || c.eq_ignore_ascii_case(".git")) {
+        return Err(refused("unsafe path component"));
+    }
+    let mut cur = dir.to_path_buf();
+    for c in &comps[..comps.len() - 1] {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return Err(refused("a parent folder is a link")),
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(refused("a parent is not a folder")),
+            Err(_) => std::fs::create_dir(&cur).map_err(|e| refused(&e.to_string()))?,
+        }
+    }
+    let target = dir.join(rel);
+    let mut open = std::fs::OpenOptions::new();
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => {
+            // Remove the link itself, then create the file. The link is never opened.
+            std::fs::remove_file(&target).map_err(|e| refused(&e.to_string()))?;
+            open.write(true).create_new(true);
+        }
+        Ok(m) if m.is_file() => {
+            open.write(true).truncate(true);
+        }
+        Ok(_) => return Err(refused("a folder is in the way")),
+        Err(_) => {
+            open.write(true).create_new(true);
+        }
+    }
+    use std::io::Write;
+    let mut f = open.open(&target).map_err(|e| refused(&e.to_string()))?;
+    f.write_all(bytes).map_err(|e| refused(&e.to_string()))
+}
+
+/// Writes the stored bytes of each file in `applied` that git apply wrote and that is a regular
+/// file in the snapshot. A snapshot link is never written here. Only Monk-Raw snapshots pass `sums`.
+fn write_raw(dir: &Path, sha: &str, sums: Option<&[(String, String)]>, applied: &[String]) -> Result<(), String> {
     let Some(sums) = sums else { return Ok(()) };
     for (f, _) in sums {
-        if !files.contains(f) || skip.contains(f) {
+        if !applied.contains(f) {
             continue;
+        }
+        match snapshot_mode(dir, sha, f)?.as_deref() {
+            Some("100644") | Some("100755") => {}
+            _ => continue,
         }
         let mut c = git(dir);
         c.args(["cat-file", "blob", &format!("{sha}:{f}")]);
         let bytes = run(c)?;
-        std::fs::write(dir.join(f), bytes).map_err(|e| format!("cannot write {f}: {e}"))?;
+        safe_write(dir, f, &bytes)?;
     }
     Ok(())
+}
+
+/// The paths that `git apply` would write for this patch (its own parse, no write).
+fn apply_paths(dir: &Path, patch: &[u8]) -> Result<Vec<String>, String> {
+    let mut c = git(dir);
+    c.args(["apply", "--numstat", "-"]);
+    let out = run_in(c, Some(patch))?;
+    Ok(String::from_utf8_lossy(&out).lines().filter_map(|l| l.splitn(3, '\t').nth(2)).map(str::to_string).collect())
 }
 
 pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Result<Done, Fail> {
@@ -149,9 +241,11 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
         let all = patch(&literal)?;
         if apply(&all, &["--check"]).is_ok() {
             apply(&all, &[])?;
-            write_raw(&dir, &sha, sums.as_deref(), &files, &[])?;
+            // Raw bytes only after git apply succeeded, and only for the paths it wrote.
+            write_raw(&dir, &sha, sums.as_deref(), &apply_paths(&dir, &all)?)?;
         } else {
             // Only the files that do not apply cleanly get a 3-way merge. Other files stay as they are.
+            // No raw write here: a refused patch writes nothing of ours.
             let bad: Vec<String> = literal
                 .iter()
                 .filter(|f| patch(std::slice::from_ref(*f)).map_or(true, |p| apply(&p, &["--check"]).is_err()))
@@ -161,10 +255,6 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
             let mut c = git(&dir);
             c.args(["diff", "--name-only", "-z", "--diff-filter=U"]);
             let conflicts = split0(&run(c)?);
-            // The files that merged cleanly still get their exact bytes. Conflict files keep their markers.
-            let touched: Vec<String> =
-                files.iter().filter(|f| bad.contains(&format!(":(literal){f}"))).cloned().collect();
-            write_raw(&dir, &sha, sums.as_deref(), &touched, &conflicts)?;
             return Err(if conflicts.is_empty() { Fail::Error(e) } else { Fail::Conflict(conflicts) });
         }
         // Like `git stash apply`: the restored changes stay unstaged.
@@ -172,8 +262,9 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
         c.args(["reset", "-q"]);
         line(c)?;
     }
-    // Raw snapshots: every written file must match its sha256 sum. Only then is `verified` true.
+    // Raw snapshots: each written regular file needs a sum, and the sum must match.
     let mut verified = false;
+    let mut unchecked = Vec::new();
     if let Some(sums) = &sums {
         #[cfg(feature = "test-hooks")]
         {
@@ -185,26 +276,38 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
                 let _ = std::fs::write(&p, data);
             }
         }
-        let bad: Vec<String> = sums
-            .iter()
-            .filter(|(f, want)| files.contains(f) && sha256_file(&dir.join(f)).as_deref() != Some(want.as_str()))
-            .map(|(f, _)| f.clone())
-            .collect();
-        if !bad.is_empty() {
-            return Err(Fail::Mismatch(bad));
+        let mut bad = Vec::new();
+        for f in &files {
+            let is_file = std::fs::symlink_metadata(dir.join(f)).map(|m| m.is_file()).unwrap_or(false);
+            if !is_file {
+                continue;
+            }
+            match sums.iter().find(|(p, _)| p == f) {
+                None => unchecked.push(f.clone()),
+                Some((_, want)) => {
+                    if sha256_file(&dir.join(f)).as_deref() != Some(want.as_str()) {
+                        bad.push(f.clone());
+                    }
+                }
+            }
         }
-        verified = true;
+        if !bad.is_empty() {
+            return Err(Fail::Mismatch(Mismatch { sha, dir, written: files, bad }));
+        }
+        verified = unchecked.is_empty();
     }
-    Ok(Done { sha, dir, files, verified })
+    Ok(Done { sha, dir, files, unchecked, verified })
 }
 
 pub fn json(d: &Done) -> String {
     let f: Vec<String> = d.files.iter().map(|f| js(f)).collect();
+    let u: Vec<String> = d.unchecked.iter().map(|f| js(f)).collect();
     format!(
-        "{{\"sha\":{},\"dir\":{},\"files\":[{}],\"verified\":{}}}",
+        "{{\"sha\":{},\"dir\":{},\"files\":[{}],\"unchecked\":[{}],\"verified\":{}}}",
         js(&d.sha),
         js(&d.dir.to_string_lossy()),
         f.join(","),
+        u.join(","),
         d.verified
     )
 }

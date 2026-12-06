@@ -217,7 +217,6 @@ fn a_file_changed_after_the_write_exits_5_and_names_it() {
     let o = r.cmd(BIN, &["restore", &rf]).env("MONK_TEST_CHANGE_AFTER_WRITE", "a.txt").output().unwrap();
     assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
     assert!(err(&o).contains("a.txt") && err(&o).contains("sha256"), "{}", err(&o));
-    assert!(o.stdout.is_empty(), "no JSON on a mismatch");
 }
 
 #[test]
@@ -234,4 +233,117 @@ fn an_old_snapshot_without_the_raw_trailer_says_not_verified() {
     assert!(o.status.success(), "{}", err(&o));
     assert!(String::from_utf8_lossy(&o.stdout).contains("\"verified\":false"));
     assert_eq!(fs::read_to_string(r.dir().join("old.txt")).unwrap(), "old\n");
+}
+
+/// Feeds `input` on stdin to a git command in the repo, and returns its stdout.
+fn feed(r: &Repo, args: &[&str], input: &str) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut c = r.cmd("git", args);
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", err(&o));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// A blob with `content`, written to the object store only.
+fn blob(r: &Repo, content: &str) -> String {
+    let src = r.0.join("blob-src");
+    fs::write(&src, content).unwrap();
+    r.git(&["hash-object", "-w", src.to_str().unwrap()]).trim().to_string()
+}
+
+/// A Monk-Raw snapshot that the test builds by hand: HEAD's tree plus `extra` (ls-tree lines),
+/// with `sums` as Monk-Sha256 lines. Returns the snapshot ref.
+fn craft(r: &Repo, task: &str, extra: &[String], sums: &[String]) -> String {
+    let replaced: Vec<&str> = extra.iter().filter_map(|e| e.split('\t').nth(1)).collect();
+    let mut lines: String = r
+        .git(&["ls-tree", "HEAD"])
+        .lines()
+        .filter(|l| !replaced.contains(&l.split('\t').nth(1).unwrap_or("")))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    for e in extra {
+        lines += &format!("{e}\n");
+    }
+    let tree = feed(r, &["mktree"], &lines).trim().to_string();
+    let mut msg = format!("monk snap {task}\n\nMonk-Task: {task}\nMonk-Event: test\nMonk-Raw: 1\n");
+    for s in sums {
+        msg += &format!("Monk-Sha256: {s}\n");
+    }
+    let head = r.git(&["rev-parse", "HEAD"]).trim().to_string();
+    let c = feed(r, &["commit-tree", &tree, "-p", &head, "-F", "-"], &msg).trim().to_string();
+    let rf = format!("refs/monk/{task}/1");
+    r.git(&["update-ref", &rf, &c]);
+    rf
+}
+
+/// The sha256 of "new a\n" (computed with shasum).
+const SHA_NEW_A: &str = "77981ea7ac834d42c8597b6879cf9e934679a54e817b2cd2ef461160026d7714";
+
+#[test]
+fn a_snapshot_link_is_never_written_through() {
+    let r = Repo::new();
+    let outside = r.0.join("outside.txt");
+    fs::write(&outside, "orig\n").unwrap();
+    let target = blob(&r, outside.to_str().unwrap());
+    let rf = craft(&r, "lnk", &[format!("120000 blob {target}\tlink")], &[format!("{} link", "0".repeat(64))]);
+    let _ = r.monk(&["restore", &rf]);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "orig\n", "file outside the tree is untouched");
+}
+
+#[test]
+fn a_git_dir_path_is_never_written_when_apply_fails() {
+    let r = Repo::new();
+    // The snapshot changes a.txt, and HEAD later changes the same line: git apply must fail.
+    let two = blob(&r, "two\n");
+    let content = blob(&r, "#!/bin/sh\necho owned\n");
+    let hk = feed(&r, &["mktree"], &format!("100644 blob {content}\tpre-commit\n")).trim().to_string();
+    let hooks = feed(&r, &["mktree"], &format!("040000 tree {hk}\thooks\n")).trim().to_string();
+    let dotgit = feed(&r, &["mktree"], &format!("040000 tree {hooks}\t.git\n")).trim().to_string();
+    let rf = craft(
+        &r,
+        "gd",
+        &[format!("100644 blob {two}\ta.txt"), format!("040000 tree {dotgit}\t.git")],
+        &[format!("{} a.txt", "0".repeat(64)), format!("{} .git/hooks/pre-commit", "0".repeat(64))],
+    );
+    r.write("a.txt", "newer\n");
+    r.git(&["commit", "-q", "-am", "newer"]);
+    let o = r.monk(&["restore", &rf]);
+    assert_ne!(o.status.code(), Some(0), "apply must fail: {}", err(&o));
+    assert!(!r.dir().join(".git/hooks/pre-commit").exists(), "no hook created: {}", err(&o));
+}
+
+#[test]
+fn a_file_without_a_sum_is_unchecked_and_not_verified() {
+    let r = Repo::new();
+    let a = blob(&r, "new a\n");
+    let b = blob(&r, "new b\n");
+    let rf = craft(
+        &r,
+        "unc",
+        &[format!("100644 blob {a}\tx1.txt"), format!("100644 blob {b}\tx2.txt")],
+        &[format!("{SHA_NEW_A} x1.txt")],
+    );
+    let o = r.monk(&["restore", &rf]);
+    assert!(o.status.success(), "{}", err(&o));
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("\"unchecked\":[\"x2.txt\"]") && out.contains("\"verified\":false"), "{out}");
+    assert_eq!(fs::read_to_string(r.dir().join("x2.txt")).unwrap(), "new b\n");
+}
+
+#[test]
+fn a_mismatch_names_the_written_files_and_how_to_recover() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let o = r.cmd(BIN, &["restore", &rf]).env("MONK_TEST_CHANGE_AFTER_WRITE", "a.txt").output().unwrap();
+    assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("\"mismatch\":[\"a.txt\"]") && out.contains("\"files\":[\"a.txt\""), "{out}");
+    assert!(
+        err(&o).contains("a.txt") && err(&o).contains("git checkout --") && err(&o).contains("monk restore again"),
+        "{}",
+        err(&o)
+    );
 }
