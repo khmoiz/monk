@@ -128,6 +128,11 @@ fn each_risky_command_snaps() {
         "python -c 'print(1)'",
         "node -e 'require(\"fs\")'",
         "ruby -e 'puts 1'",
+        "python3.12 -c 'open(\"a.txt\", \"w\")'",
+        "python3.12 -c 'print(1)'",
+        "node --eval 'require(\"fs\")'",
+        "node -p 'require(\"fs\").writeFileSync(\"a.txt\", \"x\")'",
+        "node --print 'require(\"fs\")'",
         "git commit --amend -m fixed",
         r#"echo "quoted" > f.txt"#,
     ];
@@ -331,4 +336,43 @@ fn the_timeout_variable_sets_the_limit() {
     assert!(took.as_millis() < 1800, "took {took:?}");
     let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
     assert!(log.contains("error=timeout"), "{log}");
+}
+
+/// A timeout stops the whole snap. Its gitleaks child (a fake that sleeps 30 s, first on PATH)
+/// must not run on after the hook returns. The fake writes its process group id first.
+#[cfg(unix)]
+#[test]
+fn a_timeout_stops_the_gitleaks_child_too() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+    let r = Repo::new();
+    r.write("a.txt", "slow\n");
+    let bin = r.0.join("fakebin");
+    fs::create_dir_all(&bin).unwrap();
+    let pgid_file = r.0.join("pgid.txt");
+    let fake = bin.join("gitleaks");
+    fs::write(&fake, format!("#!/bin/sh\nps -o pgid= -p $$ > '{}'\nsleep 30\n", pgid_file.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let json = hermes("write_file", &obj("path", &path(&r, "a.txt")), &cwd(&r));
+    let start = Instant::now();
+    let o = hook_env(&r, &json, &[("PATH", path_env.as_str()), ("MONK_HOOK_TIMEOUT_SECS", "1")]);
+    let took = start.elapsed();
+    assert_quiet(&o);
+    // The limit is 1 s. Under 5 s proves the hook did not wait for the 30 s sleep.
+    assert!(took.as_secs() < 5, "took {took:?}");
+    let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
+    assert!(log.contains("error=timeout"), "{log}");
+    let pgid = fs::read_to_string(&pgid_file).expect("the fake gitleaks did not start").trim().to_string();
+    // Poll up to 2 s: a killed process can take a moment to disappear from the group.
+    let mut left = String::new();
+    for _ in 0..20 {
+        let p = Command::new("pgrep").args(["-g", &pgid]).output().unwrap();
+        left = String::from_utf8_lossy(&p.stdout).trim().to_string();
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(left.is_empty(), "processes left in group {pgid}: {left}");
 }
