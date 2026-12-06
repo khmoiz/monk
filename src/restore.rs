@@ -33,7 +33,17 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
             lock.display()
         )));
     }
-    let sha = rev(top, r).ok_or_else(|| format!("no snapshot named {r:?}"))?;
+    // Only a ref under refs/monk/ is a snapshot. A branch, tag or raw sha would apply any commit.
+    let mut c = git(top);
+    c.args(["rev-parse", "--verify", "-q", "--symbolic-full-name", r]);
+    let full = line(c).unwrap_or_default();
+    if !full.starts_with("refs/monk/") {
+        if r.starts_with("refs/monk/") {
+            return Err(Fail::Error(format!("no snapshot named {r:?}")));
+        }
+        return Err(Fail::Refused(format!("{r:?} is not a ref under refs/monk/. Give a snapshot ref from monk log")));
+    }
+    let sha = rev(top, &full).ok_or_else(|| format!("no snapshot named {r:?}"))?;
     let base = rev(top, &format!("{sha}^")).unwrap_or_else(|| EMPTY_TREE.into());
     let dir = match into {
         Some(d) => {
@@ -63,13 +73,46 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
     pathspec(&mut c);
     let files = split0(&run(c)?);
     if !files.is_empty() {
-        let mut c = git(top);
-        c.args(["diff", "--binary", "--full-index", "--no-renames", &base, &sha]);
-        pathspec(&mut c);
-        let patch = run(c)?;
+        let literal: Vec<String> = files.iter().map(|f| format!(":(literal){f}")).collect();
+        // An ignored file on disk that the snapshot changes: refuse before any write.
         let mut c = git(&dir);
-        c.args(["apply", "--3way", "-"]);
-        if let Err(e) = run_in(c, Some(&patch)) {
+        c.args(["ls-files", "-z", "-o", "-i", "--exclude-standard", "--"]).args(&literal);
+        let mut clash = Vec::new();
+        for f in split0(&run(c)?) {
+            let mut c = git(top);
+            c.args(["cat-file", "blob", &format!("{sha}:{f}")]);
+            if run(c).ok() != std::fs::read(dir.join(&f)).ok() {
+                clash.push(f);
+            }
+        }
+        if !clash.is_empty() {
+            return Err(Fail::Refused(format!(
+                "ignored files on disk differ from the snapshot: {}. Move them, then restore",
+                clash.join(", ")
+            )));
+        }
+        let patch = |only: &[String]| {
+            let mut c = git(top);
+            c.args(["diff", "--binary", "--full-index", "--no-renames", &base, &sha, "--"]).args(only);
+            run(c)
+        };
+        let apply = |p: &[u8], args: &[&str]| {
+            let mut c = git(&dir);
+            c.arg("apply").args(args).arg("-");
+            run_in(c, Some(p))
+        };
+        // All or nothing: a plain apply that passes --check writes every file or none.
+        let all = patch(&literal)?;
+        if apply(&all, &["--check"]).is_ok() {
+            apply(&all, &[])?;
+        } else {
+            // Only the files that do not apply cleanly get a 3-way merge. Other files stay as they are.
+            let bad: Vec<String> = literal
+                .iter()
+                .filter(|f| patch(std::slice::from_ref(*f)).map_or(true, |p| apply(&p, &["--check"]).is_err()))
+                .cloned()
+                .collect();
+            let e = apply(&patch(&bad)?, &["--3way"]).err().unwrap_or_default();
             let mut c = git(&dir);
             c.args(["diff", "--name-only", "-z", "--diff-filter=U"]);
             let conflicts = split0(&run(c)?);

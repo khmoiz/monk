@@ -107,3 +107,48 @@ fn log_prints_json_lines_with_trailers_in_n_order() {
     assert_eq!(all.lines().count(), 12);
     assert!(all.lines().last().unwrap().contains("\"next\":\"fix it\""), "{all}");
 }
+
+#[test]
+fn restore_refuses_a_ref_outside_refs_monk() {
+    let r = Repo::new();
+    snapped(&r);
+    let head = r.git(&["rev-parse", "HEAD"]);
+    r.git(&["tag", "v1"]);
+    for bad in ["main", head.trim(), "v1", "HEAD"] {
+        let o = r.monk(&["restore", bad]);
+        assert_eq!(o.status.code(), Some(REFUSED), "{bad}: {}", err(&o));
+        assert!(err(&o).contains("refs/monk/"), "{bad}: {}", err(&o));
+    }
+    assert_eq!(r.git(&["status", "--porcelain"]), "", "tree unchanged");
+}
+
+#[test]
+fn restore_refuses_an_ignored_file_with_other_content_and_writes_nothing() {
+    let r = Repo::new();
+    r.write("x.txt", "from the snapshot\n");
+    r.write("new.txt", "untracked\n");
+    let rf = field(&r.snap(&["--task", "ig"]), "ref");
+    fs::remove_file(r.dir().join("x.txt")).unwrap();
+    fs::remove_file(r.dir().join("new.txt")).unwrap();
+    r.write(".gitignore", "*.log\nx.txt\n");
+    r.git(&["commit", "-q", "-am", "ignore x"]);
+    r.write("x.txt", "local ignored work\n");
+    let o = r.monk(&["restore", &rf]);
+    assert_eq!(o.status.code(), Some(REFUSED), "{}", err(&o));
+    assert!(err(&o).contains("x.txt"), "{}", err(&o));
+    assert_eq!(fs::read_to_string(r.dir().join("x.txt")).unwrap(), "local ignored work\n");
+    assert!(!r.dir().join("new.txt").exists(), "nothing written");
+}
+
+#[test]
+fn a_conflicting_restore_changes_only_the_conflict_files() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    r.write("a.txt", "newer commit\n");
+    r.git(&["commit", "-q", "-am", "newer"]);
+    let o = r.monk(&["restore", &rf]);
+    assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
+    // Only a.txt carries markers. The clean parts of the snapshot are not written.
+    assert_eq!(r.git(&["status", "--porcelain"]), "UU a.txt\n");
+    assert!(!r.dir().join("new.txt").exists() && !r.dir().join("b.txt").exists());
+}

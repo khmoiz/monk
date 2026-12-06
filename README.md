@@ -47,11 +47,13 @@ What it does:
 - It leaves the restored changes unstaged.
 - With paths after `--`, it restores only those paths.
 - With `--into-new-worktree <dir>`, it makes a new worktree at HEAD (detached) and restores there.
-- On a conflict, it stops, leaves conflict markers like git, and names the files. The exit code is 5.
+- It writes all files or none. On a conflict, it writes conflict markers only into the files that conflict and names them. It writes no other file. The exit code is 5.
 - It prints JSON: `{sha, dir, files}`.
 
 What it does not do:
 
+- It restores only a ref under `refs/monk/`. A branch, a tag or a raw sha gives exit code 4.
+- It does not overwrite an ignored file on disk that differs from the snapshot. It names the file and exits with code 4.
 - It does not restore into a dirty tree. It names the dirty files and exits with code 4. Untracked files count as dirty.
 - It does not run when `index.lock` exists. It names the lock, does not remove it, and exits with code 4.
 - It does not overwrite newer work without a conflict marker.
