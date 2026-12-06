@@ -91,7 +91,8 @@ fn restore_of_an_unknown_ref_fails() {
 #[test]
 fn log_prints_json_lines_with_trailers_in_n_order() {
     let r = Repo::new();
-    for _ in 0..11 {
+    for i in 0..11 {
+        r.write("a.txt", &format!("{i}\n"));
         r.snap(&["--task", "a", "--session", "s1"]);
     }
     r.snap(&["--task", "b", "--next", "fix it"]);
@@ -103,7 +104,7 @@ fn log_prints_json_lines_with_trailers_in_n_order() {
     assert_eq!(refs, want, "ordered by n as a number");
     let first = out.lines().next().unwrap();
     assert!(first.contains("\"n\":1,") && first.contains("\"session\":\"s1\""), "{first}");
-    assert!(first.contains("\"git_state\":\"clean\"") && first.contains("\"skipped\":[]"), "{first}");
+    assert!(first.contains("\"git_state\":\"none\"") && first.contains("\"skipped\":[]"), "{first}");
     let all = String::from_utf8(r.monk(&["log"]).stdout).unwrap();
     assert_eq!(all.lines().count(), 12);
     assert!(all.lines().last().unwrap().contains("\"next\":\"fix it\""), "{all}");
@@ -386,5 +387,90 @@ fn a_mismatch_names_the_written_files_and_how_to_recover() {
         err(&o).contains("a.txt") && err(&o).contains("git checkout --") && err(&o).contains("monk restore again"),
         "{}",
         err(&o)
+    );
+}
+
+#[test]
+fn snap_and_restore_count_a_rename_once() {
+    let r = Repo::new();
+    fs::rename(r.dir().join("a.txt"), r.dir().join("renamed.txt")).unwrap();
+    let out = r.snap(&["--task", "rn"]);
+    assert!(out.contains("\"files\":1,"), "{out}");
+    let rf = field(&out, "ref");
+    fs::remove_file(r.dir().join("renamed.txt")).unwrap();
+    r.git(&["checkout", "-q", "--", "a.txt"]);
+    let o = r.monk(&["restore", &rf]);
+    assert!(o.status.success(), "{}", err(&o));
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(text.contains("\"files\":[\"renamed.txt\"]"), "one path for the rename: {text}");
+}
+
+/// The number in `"files":N` of a snap output.
+fn snap_files(out: &str) -> usize {
+    let s = out.split("\"files\":").nth(1).unwrap();
+    s[..s.find(',').unwrap()].parse().unwrap()
+}
+
+/// The `"files":[...]` list of a restore output into a new worktree.
+fn restore_files(r: &Repo, rf: &str) -> String {
+    let wt = r.0.join("wt");
+    let o = r.monk(&["restore", rf, "--into-new-worktree", wt.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", err(&o));
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    text.split("\"files\":").nth(1).unwrap().split(']').next().unwrap().to_string() + "]"
+}
+
+#[test]
+fn a_rename_plus_edit_counts_once_in_snap_and_restore() {
+    let r = Repo::new();
+    let big: String = (0..40).map(|i| format!("line {i}\n")).collect();
+    r.write("big.txt", &big);
+    r.git(&["add", "big.txt"]);
+    r.git(&["commit", "-q", "-m", "big"]);
+    fs::rename(r.dir().join("big.txt"), r.dir().join("renamed.txt")).unwrap();
+    r.write("renamed.txt", &big.replace("line 7\n", "line 7 edited\n"));
+    let out = r.snap(&["--task", "re"]);
+    assert_eq!(snap_files(&out), 1, "{out}");
+    assert_eq!(restore_files(&r, &field(&out, "ref")), "[\"renamed.txt\"]");
+}
+
+#[test]
+fn a_delete_plus_add_under_the_same_name_counts_both_in_snap_and_restore() {
+    let r = Repo::new();
+    fs::remove_file(r.dir().join("a.txt")).unwrap();
+    fs::create_dir(r.dir().join("a.txt")).unwrap();
+    r.write("a.txt/inner.txt", "two\n");
+    let out = r.snap(&["--task", "da"]);
+    assert_eq!(snap_files(&out), 2, "{out}");
+    assert_eq!(restore_files(&r, &field(&out, "ref")), "[\"a.txt\",\"a.txt/inner.txt\"]");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_counts_once_in_snap_and_restore() {
+    let r = Repo::new();
+    std::os::unix::fs::symlink("a.txt", r.dir().join("link")).unwrap();
+    let out = r.snap(&["--task", "sl"]);
+    assert_eq!(snap_files(&out), 1, "{out}");
+    assert_eq!(restore_files(&r, &field(&out, "ref")), "[\"link\"]");
+}
+
+#[test]
+fn a_staged_state_is_saved_as_the_second_parent_and_survives_gc() {
+    let r = Repo::new();
+    // The staged blob differs from the working file, so only the index parent holds it.
+    r.write("a.txt", "staged\n");
+    r.git(&["add", "a.txt"]);
+    r.write("a.txt", "later\n");
+    let rf = field(&r.snap(&["--task", "gc"]), "ref");
+    assert_eq!(r.git(&["show", &format!("{rf}^2:a.txt")]), "staged\n", "the index parent holds the staged blob");
+    r.git(&["reset", "-q", "--hard"]);
+    r.git(&["gc", "--prune=now", "-q"]);
+    assert_eq!(r.git(&["show", &format!("{rf}^2:a.txt")]), "staged\n", "the index parent survives gc");
+    let fsck = r.run("git", &["fsck", "--unreachable"]);
+    assert!(
+        !String::from_utf8_lossy(&fsck.stdout).contains("unreachable tree"),
+        "{}",
+        String::from_utf8_lossy(&fsck.stdout)
     );
 }

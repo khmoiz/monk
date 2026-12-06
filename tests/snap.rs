@@ -33,16 +33,22 @@ fn snap_leaves_head_index_and_status_identical() {
     assert_eq!(files, ".gitignore\na.txt\nb.txt\nnew.txt\n", "no ignored file");
     assert_eq!(r.git(&["show", &format!("{sha}:a.txt")]), "two\n");
     let msg = r.git(&["log", "-1", "--format=%B", &sha]);
-    assert!(msg.contains("Monk-Task: demo\nMonk-Event: manual\nMonk-Git-State: clean\n"), "{msg}");
+    assert!(msg.contains("Monk-Task: demo\nMonk-Event: manual\nMonk-Git-State: none\n"), "{msg}");
 }
 
 #[test]
 fn task_ids_a_and_a_slash_1_do_not_collide() {
     let r = Repo::new();
+    // Each snap needs a change, or it makes no ref (see the unchanged rule).
+    let edit = |n: u32| r.write("a.txt", &format!("edit {n}\n"));
+    edit(1);
     assert_eq!(field(&r.snap(&["--task", "a/1"]), "ref"), "refs/monk/a%2F1/1");
+    edit(2);
     assert_eq!(field(&r.snap(&["--task", "a"]), "ref"), "refs/monk/a/1");
+    edit(3);
     assert_eq!(field(&r.snap(&["--task", "a"]), "ref"), "refs/monk/a/2");
     // The default task is the branch name.
+    edit(4);
     assert_eq!(field(&r.snap(&[]), "ref"), "refs/monk/main/1");
 }
 
@@ -59,7 +65,10 @@ fn two_concurrent_snaps_on_one_task_get_different_n() {
     let (x, y) = (spawn(), spawn());
     assert!(x.wait_with_output().unwrap().status.success());
     assert!(y.wait_with_output().unwrap().status.success());
-    assert_eq!(r.git(&["for-each-ref", "--format=%(refname)", "refs/monk/t/"]), "refs/monk/t/1\nrefs/monk/t/2\n");
+    // Two snaps of one tree: the second may see the first ref and make none (unchanged). Either way the
+    // numbers never collide, and no snap fails.
+    let refs = r.git(&["for-each-ref", "--format=%(refname)", "refs/monk/t/"]);
+    assert!(refs == "refs/monk/t/1\n" || refs == "refs/monk/t/1\nrefs/monk/t/2\n", "{refs}");
 }
 
 #[test]
@@ -256,8 +265,9 @@ fn snap_matches_disk(r: &Repo, task: &str) {
 fn a_same_size_edit_with_the_old_mtime_is_in_the_snapshot() {
     let r = Repo::new();
     same_size_setup(&r);
-    snap_matches_disk(&r, "s");
     same_size_edit(&r, 1);
+    snap_matches_disk(&r, "s");
+    same_size_edit(&r, 2);
     snap_matches_disk(&r, "s");
 }
 
@@ -269,4 +279,86 @@ fn fifty_same_size_edits_each_snap_matches_disk() {
         same_size_edit(&r, i);
         snap_matches_disk(&r, "loop");
     }
+}
+
+#[test]
+fn a_second_snap_with_no_change_makes_no_ref() {
+    let r = Repo::new();
+    r.write("a.txt", "edit\n");
+    let first = field(&r.snap(&["--task", "u"]), "ref");
+    let out = r.snap(&["--task", "u"]);
+    assert!(out.contains("\"unchanged\":true"), "{out}");
+    assert_eq!(field(&out, "ref"), first, "the newest ref is named");
+    assert_eq!(r.git(&["for-each-ref", "--format=%(refname)", "refs/monk/u/"]), "refs/monk/u/1\n");
+}
+
+#[test]
+fn a_snap_of_a_clean_tree_makes_no_ref() {
+    let r = Repo::new();
+    let out = r.snap(&["--task", "c"]);
+    assert_eq!(out.trim(), "{\"ref\":null,\"clean\":true}");
+    assert_eq!(r.git(&["for-each-ref", "refs/monk/"]), "", "no ref is made");
+}
+
+#[test]
+fn snap_help_names_the_one_file_count_rule() {
+    let r = Repo::new();
+    let o = r.monk(&["snap", "--help"]);
+    let text = String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("a rename counts once"), "{text}");
+}
+
+#[test]
+fn stage_then_snap_again_makes_a_new_ref_with_the_new_index() {
+    let r = Repo::new();
+    r.write("a.txt", "edit\n");
+    assert_eq!(field(&r.snap(&["--task", "ix2"]), "ref"), "refs/monk/ix2/1");
+    r.git(&["add", "a.txt"]);
+    let out = r.snap(&["--task", "ix2"]);
+    assert_eq!(field(&out, "ref"), "refs/monk/ix2/2", "{out}");
+    assert_eq!(r.git(&["show", "refs/monk/ix2/2^2:a.txt"]), "edit\n", "the staged state is the second parent");
+}
+
+/// A GitHub-token shaped string made at run time from the clock, so no fixed key sits in the source.
+fn generated_token() -> String {
+    const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 | 1;
+    let mut s = String::from("ghp_");
+    for _ in 0..36 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.push(ALPHA[(x % ALPHA.len() as u64) as usize] as char);
+    }
+    s
+}
+
+#[test]
+fn a_secret_staged_then_removed_from_disk_keeps_the_index_out() {
+    if Command::new("gitleaks").arg("version").output().is_err() {
+        assert!(
+            std::env::var("MONK_REQUIRE_GITLEAKS").is_err(),
+            "MONK_REQUIRE_GITLEAKS is set and gitleaks is missing"
+        );
+        eprintln!("gitleaks is not installed: test skipped");
+        return;
+    }
+    let r = Repo::new();
+    let token = generated_token();
+    r.write("keys.txt", &format!("token = {token}\n"));
+    r.git(&["add", "keys.txt"]);
+    let blob = r.git(&["rev-parse", ":keys.txt"]).trim().to_string();
+    // The working file loses the token. Only the index still holds it.
+    r.write("keys.txt", "gone\n");
+    let o = r.run(BIN, &["snap", "--task", "sec"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(out.contains("\"index\":\"skipped\"") && out.contains("\"index_skipped_reason\":\"secret\""), "{out}");
+    assert!(out.contains("{\"path\":\"keys.txt\",\"reason\":\"secret (staged)\"}"), "{out}");
+    let rf = field(&out, "ref");
+    let parent2 = r.run("git", &["rev-parse", "-q", "--verify", &format!("{rf}^2")]);
+    assert!(!parent2.status.success(), "no index parent for this snapshot");
+    let reach = r.git(&["rev-list", "--objects", "--glob=refs/monk/*"]);
+    assert!(!reach.contains(&blob), "the token blob is reachable from refs/monk");
+    assert!(!reach.contains(&blob[..12]), "the token blob is reachable from refs/monk");
 }

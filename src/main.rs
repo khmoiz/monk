@@ -26,6 +26,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Save the working tree under refs/monk/<task>/<n>. HEAD, the index and the tree do not change.
+    ///
+    /// No ref is made when the tree equals HEAD (prints {"ref":null,"clean":true}), or when the tree
+    /// equals the newest ref of the task (prints {"ref":<ref>,"unchanged":true}).
+    ///
+    /// The file count is one rule, also used by restore: the changed paths against HEAD, counting
+    /// deletes, and a rename counts once (as its new path). A skipped file is not counted.
+    ///
+    /// git_state: none, merge, rebase, cherry-pick or detached. `none` means no operation is in progress.
     Snap {
         /// Task id. Default: the branch name.
         #[arg(long)]
@@ -47,6 +55,9 @@ enum Command {
         plain: bool,
     },
     /// Apply a snapshot (3-way, against its parent) onto HEAD. Refuses a dirty tree and an index.lock.
+    ///
+    /// The file count is one rule, also used by snap: changed paths, deletes counted, a rename counted once.
+    ///
     Restore {
         /// The snapshot ref or sha, for example refs/monk/main/1.
         r#ref: String,

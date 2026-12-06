@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::git::{git, js, line, rev, run, run_in, sha256_file, split0, EMPTY_TREE};
-use crate::snap::git_path;
+use crate::snap::{changed_paths, git_path};
 
 pub enum Fail {
     /// monk did nothing: a lock file or a dirty tree.
@@ -202,7 +202,7 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
         return Err(Fail::Refused(format!("{r:?} is not a ref under refs/monk/. Give a snapshot ref from monk log")));
     }
     let sha = rev(top, &full).ok_or_else(|| format!("no snapshot named {r:?}"))?;
-    let base = rev(top, &format!("{sha}^")).unwrap_or_else(|| EMPTY_TREE.into());
+    let base = rev(top, &format!("{sha}^1")).unwrap_or_else(|| EMPTY_TREE.into());
     let sums = raw_sums(top, &sha)?;
     let dir = match into {
         Some(d) => {
@@ -319,7 +319,9 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
         }
         verified = unchecked.is_empty();
     }
-    Ok(Done { sha, dir, files, unchecked, verified })
+    // The same count rule as snap: changed paths, a rename once.
+    let counted = changed_paths(top, &base, &sha, paths)?;
+    Ok(Done { sha, dir, files: counted, unchecked, verified })
 }
 
 pub fn json(d: &Done) -> String {
