@@ -373,7 +373,14 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Outcome, String> {
     let newest = list.lines().filter_map(|r| r.strip_prefix(&prefix)?.parse::<u64>().ok()).max();
     if let Some(m) = newest {
         let last = format!("{prefix}{m}");
-        let same_index = staged.is_some() && tree_of(top, &format!("{last}^2")) == staged;
+        let last_index = tree_of(top, &format!("{last}^2"));
+        // A secret keeps the staged state out of both the new and the newest snapshot. Then both have no
+        // second parent, and the repeat snap is unchanged.
+        let same_index = match (&staged, &index_reason) {
+            (Some(s), _) => last_index.as_deref() == Some(s.as_str()),
+            (None, Some(_)) => last_index.is_none(),
+            (None, None) => false,
+        };
         if tree_of(top, &last).as_deref() == Some(tree.as_str()) && same_index {
             return Ok(Outcome::Unchanged(last));
         }

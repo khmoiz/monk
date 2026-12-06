@@ -23,7 +23,7 @@ What it does:
 - It creates the ref only when the ref does not exist. Two snaps on one task get two numbers.
 - It stores the raw bytes of each regular file (`git hash-object --no-filters`). No clean filter, `text=auto`, `eol` or `ident` rule changes the stored bytes. A symlink keeps its target text.
 - It writes trailers: `Monk-Task`, `Monk-Event`, `Monk-Session`, `Monk-Next`, `Monk-Git-State`, `Monk-Skipped`, `Monk-Raw: 1` and one `Monk-Sha256: <hex> <path>` for each regular file. The sha256 sums sit in the commit message, not in the tree, so restore never writes them to a file.
-- It saves the staged state (the index) like `git stash`. A commit `monk index` holds the index tree, with HEAD as its parent. That commit is the second parent of the snapshot. HEAD stays the first parent. Both parents are reachable from the ref, so `git gc` keeps them. Without a second parent (a conflicted merge, or no HEAD), the snapshot has no staged state. Restoring the staged state comes in #15.
+- It saves the staged state (the index) like `git stash`. A commit `monk index` holds the index tree, with HEAD as its parent. That commit is the second parent of the snapshot. HEAD stays the first parent. Both parents are reachable from the ref, so `git gc` keeps them. Without a second parent (a conflicted merge, or no HEAD), the snapshot has no staged state. `restore --index` puts it back.
 - It scans each staged blob that differs from its working file, as it scans the working files. A finding leaves the staged state out: no second parent, `"index":"skipped"`, `"index_skipped_reason":"secret"`, and the path in `skipped` with reason `secret (staged)`. The working-tree snapshot is still made.
 - It makes no ref when the tree equals HEAD and the index equals HEAD (clean). It makes no ref when the tree and the index equal the newest ref of the task (unchanged). A staged change always makes a ref.
 - It snaps during a merge, rebase or cherry-pick too. `Monk-Git-State` records the state.
@@ -69,7 +69,18 @@ What it does not do:
 - It does not restore into a dirty tree. It names the dirty files and exits with code 4. Untracked files count as dirty.
 - It does not run when `index.lock` exists. It names the lock, does not remove it, and exits with code 4.
 - It does not overwrite newer work without a conflict marker.
-- It does not restore the staged state. That comes in #15. It does not move HEAD.
+- It does not move HEAD.
+
+## restore --index
+
+`monk restore <ref> --index [-- <path>...]` puts back the staged changes of a snapshot. It keeps all other staged state.
+
+- It takes the diff from the snapshot's first parent (HEAD at snap time) to its second parent (the staged state). It applies that diff to a copy of the index with `git apply --cached --3way`. Then it replaces the index with the copy. It never copies the snapshot's staged tree over the index.
+- If the apply fails or leaves unmerged entries, monk leaves the index unchanged and exits 1.
+- Before any write, monk checks that each blob of the staged tree exists. A missing blob exits 1, and monk writes nothing.
+- It writes no working-tree file. A commit made after the snapshot stays committed.
+- A snapshot with no staged state (no second parent) exits 4.
+- It cannot be combined with `--into-new-worktree`. That exits 4.
 
 ## log
 

@@ -182,7 +182,76 @@ fn apply_paths(dir: &Path, patch: &[u8]) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Result<Done, Fail> {
+/// `restore --index`: the snapshot's staged changes (the diff from its first parent to its index
+/// commit, the second parent) applied to the current index with `git apply --cached --3way`.
+/// The apply runs on a copy of the index. The real index is replaced only when the apply succeeds
+/// with no unmerged entries. Otherwise nothing changes. The working tree is never written.
+fn restore_index(top: &Path, sha: &str, paths: &[String]) -> Result<Done, Fail> {
+    let Some(idx) = rev(top, &format!("{sha}^2")) else {
+        return Err(Fail::Refused(format!("{sha} has no staged state (no second parent). Nothing to restore")));
+    };
+    let base = rev(top, &format!("{sha}^1")).ok_or_else(|| Fail::Error(format!("{sha} has no first parent")))?;
+    // Every blob of the staged tree must exist before any write. A missing blob is an error (exit 1).
+    let mut c = git(top);
+    c.args(["ls-tree", "-r", "-z", &idx]);
+    let entries = split0(&run(c)?);
+    let mut shas = String::new();
+    for e in &entries {
+        if let Some((meta, _)) = e.split_once('\t') {
+            let f: Vec<&str> = meta.split(' ').collect();
+            if f.len() == 3 && f[1] == "blob" {
+                shas += f[2];
+                shas.push('\n');
+            }
+        }
+    }
+    let mut c = git(top);
+    c.args(["cat-file", "--batch-check"]);
+    let checked = String::from_utf8_lossy(&run_in(c, Some(shas.as_bytes()))?).into_owned();
+    if checked.lines().any(|l| l.ends_with(" missing")) {
+        return Err(Fail::Error(format!(
+            "the staged tree of {sha} has a missing blob. Nothing was restored: {}",
+            checked.lines().find(|l| l.ends_with(" missing")).unwrap_or("")
+        )));
+    }
+    let mut c = git(top);
+    c.args(["diff", "--binary", "--full-index", "--no-renames", &base, &idx, "--"]);
+    c.args(paths.iter().map(|p| format!(":(literal){p}")));
+    let patch = run(c)?;
+    if patch.is_empty() {
+        return Ok(Done {
+            sha: sha.to_string(),
+            dir: top.to_path_buf(),
+            files: vec![],
+            unchecked: vec![],
+            verified: false,
+        });
+    }
+    let files = apply_paths(top, &patch)?;
+    // The copy of the index: git apply works on it, and the real index file stays as it is.
+    let real = git_path(top, "index")?;
+    let tmp = git_path(top, &format!("monk-restore-index.{}", std::process::id()))?;
+    std::fs::copy(&real, &tmp).map_err(|e| format!("cannot copy the index: {e}"))?;
+    let outcome = (|| -> Result<(), String> {
+        let mut c = git(top);
+        c.env("GIT_INDEX_FILE", &tmp).args(["apply", "--cached", "--3way", "-"]);
+        run_in(c, Some(&patch))
+            .map_err(|e| format!("git apply --cached --3way failed. The index is unchanged: {e}"))?;
+        let mut c = git(top);
+        c.env("GIT_INDEX_FILE", &tmp).args(["ls-files", "-u", "-z"]);
+        if !run(c)?.is_empty() {
+            return Err("the apply left unmerged entries. The index is unchanged".into());
+        }
+        std::fs::rename(&tmp, &real).map_err(|e| format!("cannot replace the index: {e}"))
+    })();
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome?;
+    Ok(Done { sha: sha.to_string(), dir: top.to_path_buf(), files, unchecked: vec![], verified: false })
+}
+
+pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[String]) -> Result<Done, Fail> {
     // Never delete the lock: a git process may still own it.
     let lock = git_path(top, "index.lock")?;
     if lock.exists() {
@@ -202,6 +271,12 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Re
         return Err(Fail::Refused(format!("{r:?} is not a ref under refs/monk/. Give a snapshot ref from monk log")));
     }
     let sha = rev(top, &full).ok_or_else(|| format!("no snapshot named {r:?}"))?;
+    if index {
+        if into.is_some() {
+            return Err(Fail::Refused("--index cannot be combined with --into-new-worktree".into()));
+        }
+        return restore_index(top, &sha, paths);
+    }
     let base = rev(top, &format!("{sha}^1")).unwrap_or_else(|| EMPTY_TREE.into());
     let sums = raw_sums(top, &sha)?;
     let dir = match into {
