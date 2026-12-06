@@ -1,8 +1,11 @@
 //! `monk restore` and `monk log` on scratch repos in the temp folder.
 use std::fs;
+use std::process::Command;
 
 mod common;
-use common::{err, field, Repo, BIN};
+#[cfg(feature = "test-hooks")]
+use common::BIN;
+use common::{err, field, Repo};
 
 /// Exit codes from README.md.
 const REFUSED: i32 = 4;
@@ -253,6 +256,7 @@ fn a_clean_filter_does_not_change_the_snapshot_or_the_restore() {
 }
 
 #[test]
+#[cfg(feature = "test-hooks")] // Uses MONK_TEST_CHANGE_AFTER_WRITE, a test-hooks build only.
 fn a_file_changed_after_the_write_exits_5_and_names_it() {
     let r = Repo::new();
     let rf = snapped(&r);
@@ -376,6 +380,7 @@ fn a_file_without_a_sum_is_unchecked_and_not_verified() {
 }
 
 #[test]
+#[cfg(feature = "test-hooks")] // Uses MONK_TEST_CHANGE_AFTER_WRITE, a test-hooks build only.
 fn a_mismatch_names_the_written_files_and_how_to_recover() {
     let r = Repo::new();
     let rf = snapped(&r);
@@ -473,4 +478,80 @@ fn a_staged_state_is_saved_as_the_second_parent_and_survives_gc() {
         "{}",
         String::from_utf8_lossy(&fsck.stdout)
     );
+}
+
+/// `restore --index`: the staged edits of a snapshot come back staged, and a commit made after the
+/// snapshot stays committed (the reviewer's case from #14).
+#[test]
+fn restore_index_keeps_a_later_commit_and_brings_back_the_staged_edits() {
+    let r = Repo::new();
+    r.write("a.txt", "two\n");
+    r.git(&["add", "a.txt"]);
+    let rf = field(&r.snap(&["--task", "ix"]), "ref");
+    r.git(&["reset", "-q", "--hard"]);
+    r.write("n.txt", "new\n");
+    r.git(&["add", "n.txt"]);
+    r.git(&["commit", "-q", "-m", "add n"]);
+    let o = r.monk(&["restore", "--index", &rf]);
+    assert!(o.status.success(), "{}", err(&o));
+    let staged = r.git(&["diff", "--cached", "--name-status"]);
+    assert!(staged.contains("a.txt") && !staged.contains("n.txt"), "{staged}");
+    assert_eq!(r.git(&["show", ":a.txt"]), "two\n", "the staged edit is back in the index");
+    assert!(r.git(&["ls-tree", "--name-only", "HEAD"]).contains("n.txt"), "n.txt stays committed");
+    assert_eq!(fs::read_to_string(r.dir().join("n.txt")).unwrap(), "new\n");
+    assert_eq!(fs::read_to_string(r.dir().join("a.txt")).unwrap(), "one\n", "the working tree is not written");
+}
+
+/// A staged tree with a missing blob: exit 1, the index and the working tree do not change.
+#[test]
+fn restore_index_with_a_missing_blob_exits_1_and_changes_nothing() {
+    let r = Repo::new();
+    let head = r.git(&["rev-parse", "HEAD"]).trim().to_string();
+    let tree = feed(&r, &["mktree", "--missing"], "100644 blob 1234567890123456789012345678901234567890\tb.txt\n");
+    let idx = feed(&r, &["commit-tree", tree.trim(), "-p", &head, "-F", "-"], "monk index\n").trim().to_string();
+    let head_tree = r.git(&["rev-parse", "HEAD^{tree}"]).trim().to_string();
+    let snap = feed(&r, &["commit-tree", &head_tree, "-p", &head, "-p", &idx, "-F", "-"], "monk snap bad\n")
+        .trim()
+        .to_string();
+    r.git(&["update-ref", "refs/monk/bad/1", &snap]);
+    let before = r.git(&["ls-files", "-s"]);
+    let o = r.monk(&["restore", "--index", "refs/monk/bad/1"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("missing blob"), "{}", err(&o));
+    assert_eq!(r.git(&["ls-files", "-s"]), before, "the index is unchanged");
+    assert_eq!(fs::read_to_string(r.dir().join("a.txt")).unwrap(), "one\n");
+}
+
+/// `--index` cannot write a worktree: the combination is refused with exit 4.
+#[test]
+fn restore_index_with_into_new_worktree_is_refused() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let wt = r.0.join("wt");
+    let o = r.monk(&["restore", "--index", &rf, "--into-new-worktree", wt.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(REFUSED), "{}", err(&o));
+    assert!(!wt.exists());
+}
+
+/// Two snaps in a row with a staged secret: the second one is unchanged, and no new ref is made.
+#[test]
+fn a_staged_secret_makes_the_repeat_snap_unchanged() {
+    if Command::new("gitleaks").arg("version").output().is_err() {
+        assert!(
+            std::env::var("MONK_REQUIRE_GITLEAKS").is_err(),
+            "MONK_REQUIRE_GITLEAKS is set and gitleaks is missing"
+        );
+        eprintln!("gitleaks is not installed: test skipped");
+        return;
+    }
+    let r = Repo::new();
+    // An invented key in the AWS shape, built at run time so no scanner flags this source file.
+    let key = format!("{}{}", "AKIA", "QYLPMN5HHHFPZAM2");
+    r.write("keys.txt", &format!("aws_access_key_id = {key}\n"));
+    r.git(&["add", "keys.txt"]);
+    r.write("keys.txt", "gone\n");
+    let first = r.snap(&["--task", "rep"]);
+    assert!(first.contains("\"index_skipped_reason\":\"secret\""), "{first}");
+    let second = r.snap(&["--task", "rep"]);
+    assert!(second.contains("\"unchanged\":true"), "{second}");
 }

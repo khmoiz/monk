@@ -65,6 +65,10 @@ enum Command {
         /// Restore into a new worktree at this folder (HEAD, detached). Works on a dirty tree.
         #[arg(long, value_name = "DIR")]
         into_new_worktree: Option<std::path::PathBuf>,
+        /// Apply the snapshot's staged changes onto the current index. Keeps all other staged state.
+        /// Writes no file. Cannot be combined with --into-new-worktree.
+        #[arg(long)]
+        index: bool,
         /// Restore only these paths.
         #[arg(last = true)]
         paths: Vec<String>,
@@ -105,10 +109,10 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Command::Restore { r#ref, into_new_worktree, paths } => {
+        Command::Restore { r#ref, into_new_worktree, index, paths } => {
             let res = top()
                 .map_err(restore::Fail::Error)
-                .and_then(|t| restore::restore(&t, &r#ref, into_new_worktree.as_deref(), &paths));
+                .and_then(|t| restore::restore(&t, &r#ref, into_new_worktree.as_deref(), index, &paths));
             let (code, msg) = match res {
                 Ok(d) => {
                     println!("{}", restore::json(&d));
