@@ -18,7 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -139,6 +139,12 @@ fn snap(top: &Path, session: Option<&str>) -> Result<(), &'static str> {
     if let Some(s) = session {
         c.arg(format!("--session={s}"));
     }
+    // Unix: the snap leads its own process group, so a stop reaches its gitleaks child too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
     let mut child = c.spawn().map_err(|_| "spawn")?;
     let pid = child.id();
     let start = Instant::now();
@@ -148,18 +154,39 @@ fn snap(top: &Path, session: Option<&str>) -> Result<(), &'static str> {
             Ok(Some(st)) => return if st.success() { Ok(()) } else { Err("snap-failed") },
             Ok(None) if start.elapsed() < lim => thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child, pid);
                 cleanup(top, pid);
                 return Err("timeout");
             }
             Err(_) => {
-                let _ = child.kill();
+                stop(&mut child, pid);
                 cleanup(top, pid);
                 return Err("wait");
             }
         }
     }
+}
+
+/// Stops the snap and every child it started. The snap leads its own process group (id = its pid),
+/// so on Unix the group gets TERM, then KILL after 100 ms. The group id stays valid while the
+/// unreaped snap holds it, so the group is signalled before `wait` reaps the snap.
+/// Windows: no process group is set here, so only the snap child is killed. A gitleaks child can
+/// keep running there. This is a known limit of the time limit on Windows.
+fn stop(child: &mut Child, pid: u32) {
+    #[cfg(not(unix))]
+    let _ = pid;
+    #[cfg(unix)]
+    {
+        let grp = format!("-{pid}");
+        for sig in ["-TERM", "-KILL"] {
+            let _ = Command::new("kill").args([sig, "--", &grp]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            if sig == "-TERM" {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// A killed snap skips its Drop, so its temp index, lock and scan folder stay behind. Remove the
@@ -208,9 +235,7 @@ pub fn risky(cmd: &str) -> bool {
             return true;
         }
         // An inline script can write any file.
-        if matches!(base, "python" | "python3" | "node" | "ruby")
-            && words[i + 1..].iter().any(|a| *a == "-c" || *a == "-e")
-        {
+        if inline_script(base, &words[i + 1..]) {
             return true;
         }
         if base == "git" {
@@ -220,6 +245,19 @@ pub fn risky(cmd: &str) -> bool {
         }
     }
     false
+}
+
+/// An interpreter that runs code from its arguments: `python[0-9.]* -c`, `node` with `-e`, `--eval`,
+/// `-p` or `--print`, and `ruby -e`.
+fn inline_script(base: &str, args: &[&str]) -> bool {
+    if base.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')) {
+        return args.contains(&"-c");
+    }
+    match base {
+        "node" => args.iter().any(|a| matches!(*a, "-e" | "--eval" | "-p" | "--print")),
+        "ruby" => args.contains(&"-e"),
+        _ => false,
+    }
 }
 
 fn redirect(cmd: &str) -> bool {

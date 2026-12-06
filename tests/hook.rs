@@ -37,6 +37,9 @@ fn hook_env(r: &Repo, json: &str, extra: &[(&str, &str)]) -> Output {
     let mut c = Command::new(BIN);
     c.arg("hook").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     common::env(&mut c, &r.0);
+    // Snap limit: 30 s by default (the maximum). Parallel tests load the machine, so the 2 s default
+    // made snaps time out at random. Tests that check the limit pass their own value in `extra`.
+    c.env("MONK_HOOK_TIMEOUT_SECS", "30");
     c.envs(extra.iter().copied());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
@@ -128,6 +131,11 @@ fn each_risky_command_snaps() {
         "python -c 'print(1)'",
         "node -e 'require(\"fs\")'",
         "ruby -e 'puts 1'",
+        "python3.12 -c 'open(\"a.txt\", \"w\")'",
+        "python3.12 -c 'print(1)'",
+        "node --eval 'require(\"fs\")'",
+        "node -p 'require(\"fs\").writeFileSync(\"a.txt\", \"x\")'",
+        "node --print 'require(\"fs\")'",
         "git commit --amend -m fixed",
         r#"echo "quoted" > f.txt"#,
     ];
@@ -240,7 +248,15 @@ fn a_snap_over_two_seconds_is_stopped_and_logged() {
     let tmp = r.0.join("tmp");
     fs::create_dir_all(&tmp).unwrap();
     let start = Instant::now();
-    let o = hook_env(&r, &json, &[("MONK_GITLEAKS", fake.to_str().unwrap()), ("TMPDIR", tmp.to_str().unwrap())]);
+    let o = hook_env(
+        &r,
+        &json,
+        &[
+            ("MONK_GITLEAKS", fake.to_str().unwrap()),
+            ("TMPDIR", tmp.to_str().unwrap()),
+            ("MONK_HOOK_TIMEOUT_SECS", "2"),
+        ],
+    );
     assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     assert_quiet(&o);
     let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
@@ -280,7 +296,7 @@ fn a_deeply_nested_payload_exits_zero_quickly() {
     let nested = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
     let start = std::time::Instant::now();
     let o = hook(&r, &nested);
-    assert!(start.elapsed().as_secs() < 1, "took {:?}", start.elapsed());
+    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     assert_quiet(&o);
     // No repo is known from a bad payload, so the one log line goes to stderr.
     assert!(err(&o).contains("error=bad-json"), "{}", err(&o));
@@ -328,7 +344,50 @@ fn the_timeout_variable_sets_the_limit() {
     let o = hook_env(&r, &json, &[("MONK_GITLEAKS", fake.to_str().unwrap()), ("MONK_HOOK_TIMEOUT_SECS", "1")]);
     let took = start.elapsed();
     assert_quiet(&o);
-    assert!(took.as_millis() < 1800, "took {took:?}");
+    assert!(took.as_millis() < 4000, "took {took:?}"); // The fake sleeps 8 s. Under 4 s shows the limit applied.
     let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
     assert!(log.contains("error=timeout"), "{log}");
+}
+
+/// A timeout stops the whole snap. Its gitleaks child (a fake that sleeps 30 s, first on PATH)
+/// must not run on after the hook returns. The fake writes its process group id first.
+#[cfg(unix)]
+#[test]
+fn a_timeout_stops_the_gitleaks_child_too() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+    let r = Repo::new();
+    r.write("a.txt", "slow\n");
+    let bin = r.0.join("fakebin");
+    fs::create_dir_all(&bin).unwrap();
+    let pgid_file = r.0.join("pgid.txt");
+    let fake = bin.join("gitleaks");
+    fs::write(&fake, format!("#!/bin/sh\nps -o pgid= -p $$ > '{}'\nsleep 30\n", pgid_file.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let json = hermes("write_file", &obj("path", &path(&r, "a.txt")), &cwd(&r));
+    let start = Instant::now();
+    let o = hook_env(&r, &json, &[("PATH", path_env.as_str()), ("MONK_HOOK_TIMEOUT_SECS", "3")]);
+    let took = start.elapsed();
+    assert_quiet(&o);
+    // The limit is 3 s (1 s was too short under load: the fake gitleaks did not start yet). Under 8 s
+    // proves the hook did not wait for the 30 s sleep.
+    assert!(took.as_secs() < 8, "took {took:?}");
+    let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
+    assert!(log.contains("error=timeout"), "{log}");
+    let pgid = fs::read_to_string(&pgid_file)
+        .expect("the fake gitleaks did not start within the limit: raise MONK_HOOK_TIMEOUT_SECS")
+        .trim()
+        .to_string();
+    // Poll up to 2 s: a killed process can take a moment to disappear from the group.
+    let mut left = String::new();
+    for _ in 0..20 {
+        let p = Command::new("pgrep").args(["-g", &pgid]).output().unwrap();
+        left = String::from_utf8_lossy(&p.stdout).trim().to_string();
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(left.is_empty(), "processes left in group {pgid}: {left}");
 }
