@@ -26,27 +26,39 @@ fn git(dir: &Path) -> Command {
 #[cfg(unix)]
 fn sweep_stale(root: &Path) {
     let Ok(rd) = fs::read_dir(root) else { return };
-    // `libc` is not in Cargo.lock, so each pid costs one `kill` process. At most SWEEP_MAX
-    // `monk-` entries are checked per snap, so a folder full of fake entries cannot slow a snap down.
-    let mut checked = 0;
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(pid) =
-            name.strip_prefix("monk-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok())
-        else {
+    let mut scan: Vec<(String, u32)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let pid = name.strip_prefix("monk-")?.split('-').next()?.parse::<u32>().ok()?;
+            Some((name, pid))
+        })
+        .collect();
+    if scan.is_empty() {
+        return;
+    }
+    // Sorted, and a cursor file keeps the place: each snap checks the next SWEEP_MAX entries in order,
+    // wrapping. Live folders cannot hide dead ones, since every entry gets its turn within len / SWEEP_MAX snaps.
+    scan.sort();
+    let len = scan.len();
+    let cursor = root.join(SWEEP_CURSOR);
+    let start = fs::read_to_string(&cursor).ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0) % len;
+    let n = len.min(SWEEP_MAX);
+    // `libc` is not in Cargo.lock, so each pid costs one `kill` process. At most SWEEP_MAX per snap.
+    for k in 0..n {
+        let (name, pid) = &scan[(start + k) % len];
+        if *pid == std::process::id() || process_alive(*pid) {
             continue;
-        };
-        if checked == SWEEP_MAX {
-            break;
         }
-        checked += 1;
-        if pid == std::process::id() || process_alive(pid) {
-            continue;
-        }
-        let p = e.path();
+        let p = root.join(name);
         let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
     }
+    let _ = fs::write(&cursor, ((start + n) % len).to_string());
 }
+
+/// Where the sweep keeps its place. Its name has no `monk-` prefix, so the sweep never counts it.
+#[cfg(unix)]
+const SWEEP_CURSOR: &str = "sweep-cursor.txt";
 
 /// Max `monk-` scan folders the sweep checks in one snap.
 #[cfg(unix)]
