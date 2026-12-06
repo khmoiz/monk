@@ -227,3 +227,46 @@ fn the_size_cap_counts_a_symlink_not_its_target() {
     let files = r.git(&["ls-tree", "-r", "--name-only", &field(&out, "sha")]);
     assert!(files.contains("link"), "{files}");
 }
+
+/// Same-size edit with the old mtime, as when the edit lands in the clock tick of the index write.
+/// `core.trustctime=false` stands in for the same ctime tick, so the test is exact on each system.
+fn same_size_edit(r: &Repo, i: usize) {
+    let a = r.dir().join("a.txt");
+    let t = fs::metadata(&a).unwrap().modified().unwrap();
+    r.write("a.txt", &format!("{:03}\n", i % 1000));
+    fs::File::options().write(true).open(&a).unwrap().set_modified(t).unwrap();
+}
+
+/// a.txt gets an mtime 10 s back, so the index written next is clearly newer and git trusts the stat data.
+fn same_size_setup(r: &Repo) {
+    r.git(&["config", "core.trustctime", "false"]);
+    r.write("a.txt", "000\n");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    fs::File::options().write(true).open(r.dir().join("a.txt")).unwrap().set_modified(old).unwrap();
+    r.git(&["commit", "-q", "-am", "same size"]);
+}
+
+fn snap_matches_disk(r: &Repo, task: &str) {
+    let sha = field(&r.snap(&["--task", task]), "sha");
+    let disk = fs::read_to_string(r.dir().join("a.txt")).unwrap();
+    assert_eq!(r.git(&["cat-file", "-p", &format!("{sha}:a.txt")]), disk, "snapshot misses the edit");
+}
+
+#[test]
+fn a_same_size_edit_with_the_old_mtime_is_in_the_snapshot() {
+    let r = Repo::new();
+    same_size_setup(&r);
+    snap_matches_disk(&r, "s");
+    same_size_edit(&r, 1);
+    snap_matches_disk(&r, "s");
+}
+
+#[test]
+fn fifty_same_size_edits_each_snap_matches_disk() {
+    let r = Repo::new();
+    same_size_setup(&r);
+    for i in 1..=50 {
+        same_size_edit(&r, i);
+        snap_matches_disk(&r, "loop");
+    }
+}
