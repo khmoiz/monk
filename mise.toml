@@ -6,3 +6,4 @@
 "aqua:rhysd/actionlint" = "1.7.12"
 "aqua:suzuki-shunsuke/pinact" = "5.0.2"
 "aqua:astral-sh/ruff" = "0.17.6"
+"aqua:EmbarkStudios/cargo-deny" = "0.22.2"  # same version as the cargo-deny-action image

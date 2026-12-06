@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'release/**']
+    tags: ['v*']
+  workflow_dispatch: # full matrix on demand, before a release tag
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # All three systems for manual runs, tags (refs/tags/v*) and release/* branches; Ubuntu only for PRs into main.
+        # Safe: no untrusted input; base_ref and ref are branch names or tags chosen by the repo.
+        os: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/')) && fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup reads rust-toolchain.toml (exact version, rustfmt and clippy) on first cargo call.
+      - name: fmt
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Windows target
+        if: matrix.os == 'ubuntu-latest'
+        run: rustup target add x86_64-pc-windows-gnu
+      - name: Windows clippy
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      - name: test
+        run: cargo test --locked
+
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # The action's image pins cargo-deny 0.22.2; mise.toml pins the same version for local runs.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa  # v2.1.5
+        with:
+          command: check

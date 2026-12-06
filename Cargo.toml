@@ -1,0 +1,15 @@
+[package]
+name = "monk"
+version = "0.1.0"
+edition = "2021"
+description = "Local, agent-first state for CLI coding agents: checkpoints, resume and decision-linked rollback."
+license = "Apache-2.0"
+repository = "https://github.com/khmoiz/monk"
+readme = "README.md"
+keywords = ["agents", "git", "checkpoint", "resume"]
+categories = ["command-line-utilities"]
+publish = false
+exclude = [".github/", "docs/"]
+
+[dependencies]
+clap = { version = "=4.6.10", features = ["derive"] }
