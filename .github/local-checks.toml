@@ -1,0 +1,101 @@
+# Local check hooks for monk. Source: software-factory baseline/hooks/checks.toml (Rust example).
+# Commands match .github/workflows/ci.yml. Tool versions come from mise.toml and rust-toolchain.toml.
+# No Cargo project yet: the Rust checks run only when a matching file exists.
+factory_ref = "7c3ded805b43910adc45985282986ff3555349ea"  # v0.11.1-2-g7c3ded8
+
+[[checks]]
+name = "fmt"
+run = ["mise", "exec", "--", "cargo", "fmt", "--check"]
+paths = ["*.rs"]
+stage = "pre-commit"
+
+[[checks]]
+name = "gitleaks"
+run = ["mise", "exec", "--", "gitleaks", "git", "--pre-commit", "--staged"]
+paths = ["**"]
+stage = "pre-commit"
+
+[[checks]]
+name = "clippy"
+run = ["mise", "exec", "--", "cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]
+paths = ["*.rs", "Cargo.*"]
+stage = "pre-push"
+
+[[checks]]
+name = "test"
+run = ["mise", "exec", "--", "cargo", "test", "--locked"]
+paths = ["*.rs", "Cargo.*"]
+stage = "pre-push"
+min_level = "S1"
+
+[[checks]]
+name = "cargo-deny"
+# Same tool and default command as the cargo-deny-action job in ci.yml (advisories, bans, licenses, sources).
+run = ["mise", "exec", "--", "cargo", "deny", "check"]
+paths = ["Cargo.*", "deny.toml"]
+stage = "pre-push"
+
+[[checks]]
+name = "ste-lint"
+# Same check as checks-ste.toml in software-factory v0.10.0. Blockquotes, fences and ste:off blocks are skipped.
+run = ["python3", "{factory}/baseline/hooks/ste-lint.py", "{files}"]
+paths = ["docs/*.md", "README.md", "CONTRIBUTING.md"]
+stage = "pre-commit"
+
+# Refresh stages (post-*): run in the background, log to <git-dir>/refresh.log, never fail git.
+# A job runs only when its tool is on PATH. {repo} is the absolute repo root: jobs never rely on cwd.
+[[checks]]
+name = "graphify-update-nocluster"
+run = ["graphify", "update", "{repo}", "--no-cluster"]
+paths = ["*.rs", "Cargo.*", "src/**", "docs/**"]
+stage = "post-commit"
+
+[[checks]]
+name = "graphify-update-nocluster-rewrite"
+run = ["graphify", "update", "{repo}", "--no-cluster"]
+paths = ["*.rs", "Cargo.*", "src/**", "docs/**"]
+stage = "post-rewrite"
+
+[[checks]]
+name = "graphify-update"
+run = ["graphify", "update", "{repo}"]
+paths = ["*.rs", "Cargo.*", "src/**", "docs/**"]
+stage = "post-merge"
+
+[[checks]]
+name = "graphify-update-checkout"
+run = ["graphify", "update", "{repo}"]
+paths = ["*.rs", "Cargo.*", "src/**", "docs/**"]
+stage = "post-checkout"
+
+[[checks]]
+name = "base-ast-sync-checkout"
+run = ["env", "BASE_AST_SKIP_REGISTER=1", "base", "sync", "--ast", "--incremental", "--yes", "--target", "{repo}"]
+paths = ["**"]
+stage = "post-checkout"
+
+[[checks]]
+name = "base-ast-sync-merge"
+run = ["env", "BASE_AST_SKIP_REGISTER=1", "base", "sync", "--ast", "--incremental", "--yes", "--target", "{repo}"]
+paths = ["**"]
+stage = "post-merge"
+
+[[checks]]
+name = "log-decisions"
+run = ["python3", "{factory}/baseline/hooks/log_decisions.py", "HEAD"]
+paths = ["**"]
+stage = "post-commit"
+
+[[checks]]
+name = "log-decisions-merge"
+run = ["python3", "{factory}/baseline/hooks/log_decisions.py", "ORIG_HEAD..HEAD"]
+paths = ["**"]
+stage = "post-merge"
+
+# Ref job: pre-push of a v* tag. Detached, never blocks the push; logs to <git-dir>/refresh.log. Needs an LLM: once per release.
+[[checks]]
+name = "graphify-label-release"
+run = ["graphify", "label", "{repo}", "--missing-only"]
+paths = ["**"]
+stage = "pre-push"
+refs = ["refs/tags/v*"]
