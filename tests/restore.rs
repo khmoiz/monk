@@ -179,6 +179,37 @@ fn crlf_bytes_under_text_auto_come_back_exact_and_checked() {
 }
 
 #[test]
+fn names_with_non_ascii_and_emoji_come_back_exact() {
+    let r = Repo::new();
+    r.write(".gitattributes", "* text=auto eol=lf\n");
+    r.git(&["add", "-A"]);
+    r.git(&["commit", "-q", "-m", "attrs"]);
+    let names = ["\u{0645}\u{0644}\u{0641}.txt", "emoji-\u{1F600}.txt"];
+    for n in names {
+        r.write(n, "a\r\nb\r\n");
+    }
+    let out = r.snap(&["--task", "uni"]);
+    let msg = r.git(&["log", "-1", "--format=%B", &field(&out, "sha")]);
+    for n in names {
+        assert!(
+            msg.contains(&format!(
+                "Monk-Sha256: 58055bdcc73787eb88c78d36f0b4939e9c5dc1c3ad17e25cc85a6833cf1a0cab {n}\n"
+            )),
+            "{msg}"
+        );
+    }
+    for n in names {
+        fs::remove_file(r.dir().join(n)).unwrap();
+    }
+    let o = r.monk(&["restore", &field(&out, "ref")]);
+    assert!(o.status.success(), "{}", err(&o));
+    for n in names {
+        assert_eq!(fs::read(r.dir().join(n)).unwrap(), b"a\r\nb\r\n", "{n}");
+    }
+    assert!(String::from_utf8_lossy(&o.stdout).contains("\"verified\":true"), "{}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
 fn ident_keyword_comes_back_as_written() {
     let r = Repo::new();
     r.write(".gitattributes", "id.txt ident\n");

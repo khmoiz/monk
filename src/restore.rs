@@ -153,10 +153,33 @@ fn write_raw(dir: &Path, sha: &str, sums: Option<&[(String, String)]>, applied: 
 
 /// The paths that `git apply` would write for this patch (its own parse, no write).
 fn apply_paths(dir: &Path, patch: &[u8]) -> Result<Vec<String>, String> {
+    // -z: no quoting of names. A record is "added\tdeleted\tpath". A rename has an empty path
+    // and the old and new names as the next two fields.
     let mut c = git(dir);
-    c.args(["apply", "--numstat", "-"]);
+    c.args(["apply", "--numstat", "-z", "-"]);
     let out = run_in(c, Some(patch))?;
-    Ok(String::from_utf8_lossy(&out).lines().filter_map(|l| l.splitn(3, '\t').nth(2)).map(str::to_string).collect())
+    let fields: Vec<String> = out.split(|b| *b == 0).map(|f| String::from_utf8_lossy(f).into_owned()).collect();
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < fields.len() {
+        let rec = &fields[i];
+        i += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        match rec.splitn(3, '\t').nth(2) {
+            Some(p) if !p.is_empty() => paths.push(p.to_string()),
+            _ => {
+                for _ in 0..2 {
+                    if let Some(f) = fields.get(i) {
+                        paths.push(f.clone());
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    Ok(paths)
 }
 
 pub fn restore(top: &Path, r: &str, into: Option<&Path>, paths: &[String]) -> Result<Done, Fail> {
