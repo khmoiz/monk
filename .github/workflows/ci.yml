@@ -2,7 +2,7 @@ name: ci
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
   push:
     branches: [main, 'release/**']
     tags: ['v*']
@@ -21,9 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # All three systems for manual runs, tags (refs/tags/v*) and release/* branches; Ubuntu only for PRs into main.
+        # All three systems for manual runs, tags (refs/tags/v*), release/* branches and PRs into release/*; Ubuntu only for PRs into main.
         # Safe: no untrusted input; base_ref and ref are branch names or tags chosen by the repo.
-        os: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/')) && fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
+        os: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.base_ref, 'release/')) && fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -39,8 +39,16 @@ jobs:
       - name: Windows clippy
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      # gitleaks at the mise.toml version, so the secret test runs. The aqua backend checks the release checksum.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92  # v5.5.0
+        with:
+          install_args: aqua:gitleaks/gitleaks
       - name: test
-        run: cargo test --locked
+        env:
+          MONK_REQUIRE_GITLEAKS: '1'
+        run: |
+          gitleaks version
+          cargo test --locked -- --nocapture
 
   cargo-deny:
     runs-on: ubuntu-latest
