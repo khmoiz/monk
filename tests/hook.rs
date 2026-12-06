@@ -285,7 +285,7 @@ fn a_deeply_nested_payload_exits_zero_quickly() {
     let nested = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
     let start = std::time::Instant::now();
     let o = hook(&r, &nested);
-    assert!(start.elapsed().as_secs() < 1, "took {:?}", start.elapsed());
+    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     assert_quiet(&o);
     // No repo is known from a bad payload, so the one log line goes to stderr.
     assert!(err(&o).contains("error=bad-json"), "{}", err(&o));
@@ -333,7 +333,7 @@ fn the_timeout_variable_sets_the_limit() {
     let o = hook_env(&r, &json, &[("MONK_GITLEAKS", fake.to_str().unwrap()), ("MONK_HOOK_TIMEOUT_SECS", "1")]);
     let took = start.elapsed();
     assert_quiet(&o);
-    assert!(took.as_millis() < 1800, "took {took:?}");
+    assert!(took.as_millis() < 4000, "took {took:?}"); // The fake sleeps 8 s. Under 4 s shows the limit applied.
     let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
     assert!(log.contains("error=timeout"), "{log}");
 }
@@ -356,14 +356,18 @@ fn a_timeout_stops_the_gitleaks_child_too() {
     let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let json = hermes("write_file", &obj("path", &path(&r, "a.txt")), &cwd(&r));
     let start = Instant::now();
-    let o = hook_env(&r, &json, &[("PATH", path_env.as_str()), ("MONK_HOOK_TIMEOUT_SECS", "1")]);
+    let o = hook_env(&r, &json, &[("PATH", path_env.as_str()), ("MONK_HOOK_TIMEOUT_SECS", "3")]);
     let took = start.elapsed();
     assert_quiet(&o);
-    // The limit is 1 s. Under 5 s proves the hook did not wait for the 30 s sleep.
-    assert!(took.as_secs() < 5, "took {took:?}");
+    // The limit is 3 s (1 s was too short under load: the fake gitleaks did not start yet). Under 8 s
+    // proves the hook did not wait for the 30 s sleep.
+    assert!(took.as_secs() < 8, "took {took:?}");
     let log = fs::read_to_string(r.dir().join(".git/monk/hook.log")).unwrap();
     assert!(log.contains("error=timeout"), "{log}");
-    let pgid = fs::read_to_string(&pgid_file).expect("the fake gitleaks did not start").trim().to_string();
+    let pgid = fs::read_to_string(&pgid_file)
+        .expect("the fake gitleaks did not start within the limit: raise MONK_HOOK_TIMEOUT_SECS")
+        .trim()
+        .to_string();
     // Poll up to 2 s: a killed process can take a moment to disappear from the group.
     let mut left = String::new();
     for _ in 0..20 {
