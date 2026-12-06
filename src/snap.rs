@@ -146,6 +146,11 @@ pub fn snap(top: &Path, o: &Opts) -> Result<Snap, String> {
     let real = git_path(top, "index")?;
     if real.exists() {
         fs::copy(&real, &tmp.index).map_err(|e| format!("cannot copy the index: {e}"))?;
+        // Keep the mtime. git reads an entry by content only when the index is not newer than the file
+        // ("racy git"). A copy with a new mtime makes git trust the stat data and miss a same-size edit.
+        let mtime = fs::metadata(&real).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+        let f = fs::File::options().write(true).open(&tmp.index).map_err(|e| e.to_string())?;
+        f.set_modified(mtime).map_err(|e| format!("cannot set the index mtime: {e}"))?;
     }
     let g = |args: &[&str], input: Option<&[u8]>| {
         let mut c = git(top);

@@ -14,6 +14,7 @@ fn snapped(r: &Repo) -> String {
     r.write("new.txt", "untracked\n");
     r.write("b.txt", "bee\n");
     let out = r.snap(&["--task", "t"]);
+    assert_eq!(r.git(&["show", &format!("{}:a.txt", field(&out, "sha"))]), "two\n", "snapshot has the edit");
     r.git(&["checkout", "-q", "--", "a.txt"]);
     fs::remove_file(r.dir().join("new.txt")).unwrap();
     fs::remove_file(r.dir().join("b.txt")).unwrap();
