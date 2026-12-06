@@ -4,11 +4,46 @@ use std::path::{Path, PathBuf};
 use crate::git::{git, js, line, rev, run, run_in, sha256_file, split0, EMPTY_TREE};
 use crate::snap::{changed_paths, git_path};
 
+/// Escapes control and bidi characters as text, so a path or a git line cannot change the terminal.
+pub fn escape_controls(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        let bidi =
+            matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        match c {
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            _ if c.is_control() || bidi => {
+                let n = c as u32;
+                if n < 0x100 {
+                    o.push_str(&format!("\\x{n:02x}"));
+                } else {
+                    o.push_str(&format!("\\u{{{n:x}}}"));
+                }
+            }
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+/// One item in a message: escaped, then capped at 200 characters with `…` when cut.
+pub fn show(s: &str) -> String {
+    const MAX: usize = 200;
+    let e = escape_controls(s);
+    if e.chars().count() > MAX {
+        format!("{}…", e.chars().take(MAX).collect::<String>())
+    } else {
+        e
+    }
+}
+
 pub enum Fail {
     /// monk did nothing: a lock file or a dirty tree.
     Refused(String),
-    /// The apply stopped with conflict markers in these files.
-    Conflict(Vec<String>),
+    /// The apply stopped with conflict markers in these files. The second field is git's own
+    /// output: printed only with `--verbose`.
+    Conflict(Vec<String>, String),
     /// The files were written, but some do not match the sha256 sums of the snapshot.
     Mismatch(Mismatch),
     Error(String),
@@ -55,8 +90,8 @@ impl Mismatch {
     pub fn message(&self) -> String {
         format!(
             "written bytes differ from the snapshot sha256 for: {}. Written files: {}. They stay in the tree as changes. Run git checkout -- <paths>, then run monk restore again",
-            self.bad.join(", "),
-            self.written.join(", ")
+            self.bad.iter().map(|f| show(f)).collect::<Vec<_>>().join(", "),
+            self.written.iter().map(|f| show(f)).collect::<Vec<_>>().join(", ")
         )
     }
 }
@@ -182,13 +217,31 @@ fn apply_paths(dir: &Path, patch: &[u8]) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+/// Why a snapshot kept no staged state, from its `Monk-Skipped: <path> (<why> (staged))` trailer.
+/// None when the snapshot recorded no such reason.
+fn index_skip_reason(top: &Path, sha: &str) -> Result<Option<String>, String> {
+    let mut c = git(top);
+    c.args(["log", "-1", "--format=%B", sha]);
+    let msg = String::from_utf8_lossy(&run(c)?).into_owned();
+    Ok(msg
+        .lines()
+        .filter_map(|l| l.strip_prefix("Monk-Skipped: "))
+        .find_map(|r| r.strip_suffix("(staged))")?.trim_end().rsplit_once(" (").map(|(_, why)| why.to_string())))
+}
+
 /// `restore --index`: the snapshot's staged changes (the diff from its first parent to its index
 /// commit, the second parent) applied to the current index with `git apply --cached --3way`.
 /// The apply runs on a copy of the index. The real index is replaced only when the apply succeeds
 /// with no unmerged entries. Otherwise nothing changes. The working tree is never written.
 fn restore_index(top: &Path, sha: &str, paths: &[String]) -> Result<Done, Fail> {
     let Some(idx) = rev(top, &format!("{sha}^2")) else {
-        return Err(Fail::Refused(format!("{sha} has no staged state (no second parent). Nothing to restore")));
+        let msg = match index_skip_reason(top, sha)? {
+            Some(why) => {
+                format!("{sha} has no staged state. index: skipped, reason: {}. Nothing to restore", show(&why))
+            }
+            None => format!("{sha} has no staged state (no second parent). Nothing to restore"),
+        };
+        return Err(Fail::Refused(msg));
     };
     let base = rev(top, &format!("{sha}^1")).ok_or_else(|| Fail::Error(format!("{sha} has no first parent")))?;
     // Every blob of the staged tree must exist before any write. A missing blob is an error (exit 1).
@@ -257,7 +310,7 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
     if lock.exists() {
         return Err(Fail::Refused(format!(
             "{} exists. A git process runs or was killed. Remove it yourself",
-            lock.display()
+            show(&lock.display().to_string())
         )));
     }
     // Only a ref under refs/monk/ is a snapshot. A branch, tag or raw sha would apply any commit.
@@ -266,11 +319,38 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
     let full = line(c).unwrap_or_default();
     if !full.starts_with("refs/monk/") {
         if r.starts_with("refs/monk/") {
-            return Err(Fail::Error(format!("no snapshot named {r:?}")));
+            return Err(Fail::Error(format!("no snapshot named {}", show(r))));
         }
-        return Err(Fail::Refused(format!("{r:?} is not a ref under refs/monk/. Give a snapshot ref from monk log")));
+        return Err(Fail::Refused(format!(
+            "{} is not a ref under refs/monk/. Give a snapshot ref from monk log",
+            show(r)
+        )));
     }
-    let sha = rev(top, &full).ok_or_else(|| format!("no snapshot named {r:?}"))?;
+    let sha = rev(top, &full).ok_or_else(|| format!("no snapshot named {}", show(r)))?;
+    // All or nothing: every path must match a file in the snapshot, or in its parent (a deleted file).
+    // Checked here, before any write. Any miss exits 1 and names every unmatched path.
+    if !paths.is_empty() {
+        let base = rev(top, &format!("{sha}^1")).unwrap_or_else(|| EMPTY_TREE.into());
+        let mut unmatched = Vec::new();
+        for p in paths {
+            let mut found = false;
+            for tree in [sha.as_str(), base.as_str()] {
+                let mut c = git(top);
+                c.args(["ls-tree", "-r", "-z", "--name-only", tree, "--", p]);
+                found |= !run(c)?.is_empty();
+            }
+            if !found {
+                unmatched.push(show(p));
+            }
+        }
+        if !unmatched.is_empty() {
+            return Err(Fail::Error(format!(
+                "no file in {} matches: {}. Nothing was restored",
+                show(r),
+                unmatched.join(", ")
+            )));
+        }
+    }
     if index {
         if into.is_some() {
             return Err(Fail::Refused("--index cannot be combined with --into-new-worktree".into()));
@@ -293,7 +373,7 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
             if !dirty.is_empty() {
                 return Err(Fail::Refused(format!(
                     "the tree is dirty: {}. Commit the work, or give --into-new-worktree <dir>",
-                    dirty.join(", ")
+                    dirty.iter().map(|f| show(f)).collect::<Vec<_>>().join(", ")
                 )));
             }
             top.to_path_buf()
@@ -322,7 +402,7 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
         if !clash.is_empty() {
             return Err(Fail::Refused(format!(
                 "ignored files on disk differ from the snapshot: {}. Move them, then restore",
-                clash.join(", ")
+                clash.iter().map(|f| show(f)).collect::<Vec<_>>().join(", ")
             )));
         }
         let patch = |only: &[String]| {
@@ -353,7 +433,7 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
             let mut c = git(&dir);
             c.args(["diff", "--name-only", "-z", "--diff-filter=U"]);
             let conflicts = split0(&run(c)?);
-            return Err(if conflicts.is_empty() { Fail::Error(e) } else { Fail::Conflict(conflicts) });
+            return Err(if conflicts.is_empty() { Fail::Error(e) } else { Fail::Conflict(conflicts, e) });
         }
         // Like `git stash apply`: the restored changes stay unstaged.
         let mut c = git(&dir);

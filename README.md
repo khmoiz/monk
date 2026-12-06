@@ -70,6 +70,8 @@ What it does not do:
 - It does not run when `index.lock` exists. It names the lock, does not remove it, and exits with code 4.
 - It does not overwrite newer work without a conflict marker.
 - It does not move HEAD.
+- Its conflict message is one line. git's own output goes to stderr only with `--verbose`.
+- A path after `--` that matches no file in the snapshot or its parent exits 1 and names the path. Nothing is written.
 
 ## restore --index
 
@@ -79,7 +81,9 @@ What it does not do:
 - If the apply fails or leaves unmerged entries, monk leaves the index unchanged and exits 1.
 - Before any write, monk checks that each blob of the staged tree exists. A missing blob exits 1, and monk writes nothing.
 - It writes no working-tree file. A commit made after the snapshot stays committed.
-- A snapshot with no staged state (no second parent) exits 4.
+- It does not check the working tree. A dirty tree does not stop it.
+- A staged symlink is normal state. It keeps the symlink entry in the index, and it writes no file.
+- A snapshot with no staged state (no second parent) exits 4. If the snapshot recorded why (for example, a staged secret), the message names the reason: `index: skipped, reason: secret`.
 - It cannot be combined with `--into-new-worktree`. That exits 4.
 
 ## log

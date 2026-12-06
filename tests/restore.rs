@@ -555,3 +555,90 @@ fn a_staged_secret_makes_the_repeat_snap_unchanged() {
     let second = r.snap(&["--task", "rep"]);
     assert!(second.contains("\"unchanged\":true"), "{second}");
 }
+
+/// Item 3: a path that matches no file in the snapshot exits 1 and names it. Nothing is written.
+#[test]
+fn a_path_that_matches_no_file_exits_1_and_names_it() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let o = r.monk(&["restore", &rf, "--", "nosuch.txt"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("nosuch.txt"), "{}", err(&o));
+    assert_eq!(fs::read_to_string(r.dir().join("a.txt")).unwrap(), "one\n");
+    assert!(!r.dir().join("new.txt").exists(), "nothing written");
+}
+
+/// Item 2: a snapshot that kept no staged state names the recorded reason.
+#[test]
+fn a_snapshot_without_staged_state_names_the_skip_reason() {
+    let r = Repo::new();
+    let head = r.git(&["rev-parse", "HEAD"]).trim().to_string();
+    let tree = r.git(&["rev-parse", "HEAD^{tree}"]).trim().to_string();
+    let msg =
+        "monk snap skip\n\nMonk-Task: skip\nMonk-Event: test\nMonk-Raw: 1\nMonk-Skipped: keys.txt (secret (staged))\n";
+    let c = feed(&r, &["commit-tree", &tree, "-p", &head, "-F", "-"], msg).trim().to_string();
+    r.git(&["update-ref", "refs/monk/skip/1", &c]);
+    let o = r.monk(&["restore", "--index", "refs/monk/skip/1"]);
+    assert_eq!(o.status.code(), Some(REFUSED), "{}", err(&o));
+    assert!(err(&o).contains("index: skipped, reason: secret"), "{}", err(&o));
+}
+
+/// Item 4: the conflict message is one line. git's own output shows only with --verbose.
+#[test]
+fn a_conflict_message_is_one_line_and_verbose_shows_git() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    r.write("a.txt", "newer commit\n");
+    r.git(&["commit", "-q", "-am", "newer"]);
+    let o = r.monk(&["restore", &rf]);
+    assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
+    assert_eq!(err(&o).trim_end().lines().count(), 1, "one line: {}", err(&o));
+    // Verbose needs a fresh repo. The first run left conflict markers, and a dirty tree refuses
+    // the restore before any conflict can happen.
+    let v_repo = Repo::new();
+    let rf = snapped(&v_repo);
+    v_repo.write("a.txt", "newer commit\n");
+    v_repo.git(&["commit", "-q", "-am", "newer"]);
+    let v = v_repo.monk(&["restore", &rf, "--verbose"]);
+    assert_eq!(v.status.code(), Some(CONFLICT), "{}", err(&v));
+    assert!(err(&v).lines().count() > 1, "git output with --verbose: {}", err(&v));
+}
+
+/// All or nothing: one unmatched path in a mix exits 1, names it, and writes no file.
+#[test]
+fn a_mixed_path_list_with_a_miss_exits_1_and_writes_nothing() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let o = r.monk(&["restore", &rf, "--", "a.txt", "nope.txt"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("nope.txt") && !err(&o).contains("a.txt matches"), "{}", err(&o));
+    assert_eq!(fs::read_to_string(r.dir().join("a.txt")).unwrap(), "one\n", "a.txt unchanged");
+    assert!(!r.dir().join("new.txt").exists(), "nothing written");
+}
+
+/// A path with ESC, an OSC 52 clipboard sequence and a newline prints as escapes, one line.
+#[test]
+fn a_hostile_path_prints_no_control_byte() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let hostile = "nope\u{1b}]52;c;ZXZpbA==\u{7}\nfake.txt";
+    let o = r.monk(&["restore", &rf, "--", hostile]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    let e = err(&o);
+    assert!(!e.chars().any(|c| c.is_control() && c != '\n'), "raw control byte: {e:?}");
+    assert_eq!(e.trim_end().lines().count(), 1, "one line: {e:?}");
+    assert!(e.contains("\\x1b") && e.contains("\\x07") && e.contains("\\n"), "{e}");
+}
+
+/// A 3000-character path is capped in the message.
+#[test]
+fn a_long_path_is_capped_in_the_message() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    let long = "x".repeat(3000);
+    let o = r.monk(&["restore", &rf, "--", &long]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    let e = err(&o);
+    assert!(e.contains('…') && !e.contains(&"x".repeat(201)), "capped: {}", e.len());
+    assert!(e.len() < 400, "short message: {}", e.len());
+}
