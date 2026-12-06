@@ -1,12 +1,37 @@
 # Local check hooks for monk. Source: software-factory baseline/hooks/checks.toml (Rust example).
-# Rust checks (fmt, clippy, test, cargo-deny) come with the Rust scaffold PR that adds Cargo.toml.
 factory_ref = "7c3ded805b43910adc45985282986ff3555349ea"  # v0.11.1-2-g7c3ded8
+
+# Commands match .github/workflows/ci.yml. Tool versions come from mise.toml and rust-toolchain.toml.
+[[checks]]
+name = "fmt"
+run = ["mise", "exec", "--", "cargo", "fmt", "--check"]
+paths = ["*.rs"]
+stage = "pre-commit"
 
 [[checks]]
 name = "gitleaks"
 run = ["mise", "exec", "--", "gitleaks", "git", "--pre-commit", "--staged"]
 paths = ["**"]
 stage = "pre-commit"
+
+[[checks]]
+name = "clippy"
+run = ["mise", "exec", "--", "cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]
+paths = ["*.rs", "Cargo.*"]
+stage = "pre-push"
+
+[[checks]]
+name = "test"
+run = ["mise", "exec", "--", "cargo", "test", "--locked"]
+paths = ["*.rs", "Cargo.*"]
+stage = "pre-push"
+
+# Same tool and default command as the cargo-deny-action job in ci.yml.
+[[checks]]
+name = "cargo-deny"
+run = ["mise", "exec", "--", "cargo", "deny", "check"]
+paths = ["Cargo.*", "deny.toml"]
+stage = "pre-push"
 
 [[checks]]
 name = "ste-lint"
