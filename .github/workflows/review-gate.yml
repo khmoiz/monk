@@ -34,4 +34,4 @@ jobs:
       pull-requests: read
       checks: read
       statuses: write
-    uses: khmoiz/software-factory/.github/workflows/reusable-review-gate.yml@5e76a050914b6a09cb548ae0f3ffdf03be039ecc  # v0.11.1
+    uses: khmoiz/software-factory/.github/workflows/reusable-review-gate.yml@cf8d8bb347ccde6e436f209f0bf1b5cabc096e6d  # main-cf8d8bb

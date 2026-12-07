@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: khmoiz/software-factory
-          ref: 5e76a050914b6a09cb548ae0f3ffdf03be039ecc  # v0.11.1
+          ref: cf8d8bb347ccde6e436f209f0bf1b5cabc096e6d  # main-cf8d8bb
           path: gate
           persist-credentials: false
       - name: Post PR status report
