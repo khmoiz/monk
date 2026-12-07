@@ -21,35 +21,35 @@ release_base = "release/*"
 [small_diff]
 max_lines = 10
 reviewers = ["security", "alignment"]
-models = { security = "opus", alignment = "haiku" }
+models = { security = "opus", alignment = "opus" }
 
 [levels.S0]
 name = "docs"
 paths = ["**/*.md", "docs/**"]
 reviewers = ["alignment"]
 qa = ["ste-lint", "links"]
-models = { alignment = "haiku" }
+models = { alignment = "opus" }
 
 [levels.S1]
 name = "tooling"
 paths = ["tests/**", "scripts/**", ".github/**"]
 reviewers = ["software dev", "alignment"]
 qa = ["unit tests"]
-models = { "software dev" = "opus", alignment = "haiku" }
+models = { "software dev" = "opus", alignment = "opus" }
 
 [levels.S2]
 name = "screen"
 paths = ["src/ui.rs", "src/theme.rs", "src/banner.rs"]
 reviewers = ["UI/UX", "software dev", "alignment"]
 qa = ["render tests 80x24 and 130x40", "golden", "tmux capture"]
-models = { "UI/UX" = "haiku", "software dev" = "opus", alignment = "haiku" }
+models = { "UI/UX" = "haiku", "software dev" = "opus", alignment = "opus" }
 
 [levels.S3]
 name = "data"
 paths = ["src/data.rs", "src/check.rs", "src/plain.rs"]
 reviewers = ["UI/UX", "software dev", "alignment", "AI dev", "security"]
 qa = ["hostile-input tests", "mutation check"]
-models = { "UI/UX" = "haiku", "software dev" = "opus", alignment = "haiku", "AI dev" = "haiku", security = "opus" }
+models = { "UI/UX" = "haiku", "software dev" = "opus", alignment = "opus", "AI dev" = "haiku", security = "opus" }
 
 [levels.S4]
 name = "exec"
@@ -57,4 +57,4 @@ name = "exec"
 paths = ["src/actions.rs", ".github/workflows/**", ".github/review-rules.toml", "scripts/triage.py", "scripts/pr_report.py", "Cargo.toml"]
 reviewers = ["UI/UX", "software dev", "alignment", "AI dev", "security"]
 qa = ["hostile-input tests", "mutation check", "live run with harmless commands"]
-models = { "UI/UX" = "haiku", "software dev" = "opus", alignment = "haiku", "AI dev" = "haiku", security = "opus" }
+models = { "UI/UX" = "haiku", "software dev" = "opus", alignment = "opus", "AI dev" = "haiku", security = "opus" }
