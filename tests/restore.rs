@@ -80,6 +80,7 @@ fn restore_onto_newer_work_leaves_conflict_markers_and_lists_files() {
     let o = r.monk(&["restore", &rf]);
     assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
     assert!(err(&o).contains("a.txt"), "{}", err(&o));
+    assert!(err(&o).contains("--into-new-worktree"), "{}", err(&o));
     let text = fs::read_to_string(r.dir().join("a.txt")).unwrap();
     assert!(text.contains("<<<<<<<") && text.contains("newer commit") && text.contains("two"), "{text}");
 }

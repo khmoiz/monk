@@ -130,7 +130,13 @@ fn main() -> ExitCode {
                     }
                     let names: Vec<String> = f.iter().map(|x| restore::show(x)).collect();
                     let undo = restore::undo(&dir, &f);
-                    (CONFLICT, format!("conflict, fix the markers in: {}. Undo: {undo}", names.join(", ")))
+                    (
+                        CONFLICT,
+                        format!(
+                            "conflict, fix the markers in: {}, or give --into-new-worktree DIR. Undo: {undo}",
+                            names.join(", ")
+                        ),
+                    )
                 }
                 Err(restore::Fail::Mismatch(m)) => {
                     println!("{}", m.json());
