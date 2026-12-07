@@ -1,5 +1,5 @@
 # Local check hooks for monk. Source: software-factory baseline/hooks/checks.toml (Rust example).
-factory_ref = "7c3ded805b43910adc45985282986ff3555349ea"  # v0.11.1-2-g7c3ded8
+factory_ref = "a04db942840e30d235c9c249593ee59acf8bc9d3"  # v0.12.0
 
 # Commands match .github/workflows/ci.yml. Tool versions come from mise.toml and rust-toolchain.toml.
 [[checks]]

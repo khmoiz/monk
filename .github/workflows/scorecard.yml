@@ -15,4 +15,4 @@ jobs:
       contents: read
       actions: read
       security-events: write
-    uses: khmoiz/software-factory/.github/workflows/reusable-scorecard.yml@5e76a050914b6a09cb548ae0f3ffdf03be039ecc  # v0.11.1
+    uses: khmoiz/software-factory/.github/workflows/reusable-scorecard.yml@a04db942840e30d235c9c249593ee59acf8bc9d3  # v0.12.0
