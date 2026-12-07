@@ -13,4 +13,4 @@ jobs:
     permissions:
       contents: read
       issues: read
-    uses: khmoiz/software-factory/.github/workflows/reusable-pr-body.yml@50e9830a3b008b30d15fd1e536d455732597c5a7  # v0.14.0
+    uses: khmoiz/software-factory/.github/workflows/reusable-pr-body.yml@16db496e7826d352e105b07c3fd5d98ac9c4ea20  # v0.15.0
