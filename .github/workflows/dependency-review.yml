@@ -12,4 +12,4 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: khmoiz/software-factory/.github/workflows/reusable-dependency-review.yml@cf8d8bb347ccde6e436f209f0bf1b5cabc096e6d  # main-cf8d8bb
+    uses: khmoiz/software-factory/.github/workflows/reusable-dependency-review.yml@a04db942840e30d235c9c249593ee59acf8bc9d3  # v0.12.0
