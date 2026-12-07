@@ -642,3 +642,34 @@ fn a_long_path_is_capped_in_the_message() {
     assert!(e.contains('…') && !e.contains(&"x".repeat(201)), "capped: {}", e.len());
     assert!(e.len() < 400, "short message: {}", e.len());
 }
+
+/// A conflict prints an undo command, and running it leaves the tree clean.
+#[test]
+fn a_conflict_prints_an_undo_command_that_leaves_a_clean_status() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    r.write("a.txt", "newer commit\n");
+    r.git(&["commit", "-q", "-am", "newer"]);
+    let o = r.monk(&["restore", &rf]);
+    assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
+    let msg = err(&o);
+    let undo = msg.split("Undo: ").nth(1).expect(&msg).trim_end().to_string();
+    let sh = Command::new("sh").arg("-c").arg(&undo).output().unwrap();
+    assert!(sh.status.success(), "{undo}: {}", String::from_utf8_lossy(&sh.stderr));
+    assert_eq!(r.git(&["status", "--porcelain"]), "", "after {undo}");
+}
+
+/// A restore on a tree with a conflict names the undo and never says to commit the markers.
+#[test]
+fn a_restore_on_a_conflicted_tree_does_not_say_commit() {
+    let r = Repo::new();
+    let rf = snapped(&r);
+    r.write("a.txt", "newer commit\n");
+    r.git(&["commit", "-q", "-am", "newer"]);
+    let o = r.monk(&["restore", &rf]);
+    assert_eq!(o.status.code(), Some(CONFLICT), "{}", err(&o));
+    let again = r.monk(&["restore", &rf]);
+    assert_eq!(again.status.code(), Some(REFUSED), "{}", err(&again));
+    assert!(!err(&again).contains("Commit"), "{}", err(&again));
+    assert!(err(&again).contains("Undo: "), "{}", err(&again));
+}

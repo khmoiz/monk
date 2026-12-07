@@ -38,12 +38,19 @@ pub fn show(s: &str) -> String {
     }
 }
 
+/// The git command that drops the conflict and puts the files back to HEAD. Quoted for a shell.
+pub fn undo(dir: &Path, files: &[String]) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let names: Vec<String> = files.iter().map(|f| q(f)).collect();
+    format!("git -C {} restore --source=HEAD --staged --worktree -- {}", q(&dir.display().to_string()), names.join(" "))
+}
+
 pub enum Fail {
     /// monk did nothing: a lock file or a dirty tree.
     Refused(String),
     /// The apply stopped with conflict markers in these files. The second field is git's own
-    /// output: printed only with `--verbose`.
-    Conflict(Vec<String>, String),
+    /// output: printed only with `--verbose`. The third field is the tree the files are in.
+    Conflict(Vec<String>, String, PathBuf),
     /// The files were written, but some do not match the sha256 sums of the snapshot.
     Mismatch(Mismatch),
     Error(String),
@@ -371,6 +378,17 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
             c.args(["-c", "status.renames=false", "status", "--porcelain", "-z", "--untracked-files=all"]);
             let dirty: Vec<String> = split0(&run(c)?).iter().map(|e| e.get(3..).unwrap_or(e).to_string()).collect();
             if !dirty.is_empty() {
+                // A conflict left by an earlier restore: name the undo, never say to commit the markers.
+                let mut c = git(top);
+                c.args(["diff", "--name-only", "-z", "--diff-filter=U"]);
+                let unmerged = split0(&run(c)?);
+                if !unmerged.is_empty() {
+                    return Err(Fail::Refused(format!(
+                        "the tree has a conflict in: {}. Undo: {}",
+                        unmerged.iter().map(|f| show(f)).collect::<Vec<_>>().join(", "),
+                        undo(top, &unmerged)
+                    )));
+                }
                 return Err(Fail::Refused(format!(
                     "the tree is dirty: {}. Commit the work, or give --into-new-worktree <dir>",
                     dirty.iter().map(|f| show(f)).collect::<Vec<_>>().join(", ")
@@ -433,7 +451,11 @@ pub fn restore(top: &Path, r: &str, into: Option<&Path>, index: bool, paths: &[S
             let mut c = git(&dir);
             c.args(["diff", "--name-only", "-z", "--diff-filter=U"]);
             let conflicts = split0(&run(c)?);
-            return Err(if conflicts.is_empty() { Fail::Error(e) } else { Fail::Conflict(conflicts, e) });
+            return Err(if conflicts.is_empty() {
+                Fail::Error(e)
+            } else {
+                Fail::Conflict(conflicts, e, dir.to_path_buf())
+            });
         }
         // Like `git stash apply`: the restored changes stay unstaged.
         let mut c = git(&dir);

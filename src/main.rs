@@ -122,14 +122,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(OK);
                 }
                 Err(restore::Fail::Refused(e)) => (REFUSED, e),
-                Err(restore::Fail::Conflict(f, detail)) => {
+                Err(restore::Fail::Conflict(f, detail, dir)) => {
                     if verbose {
                         for line in detail.lines() {
                             eprintln!("git: {}", restore::show(line));
                         }
                     }
                     let names: Vec<String> = f.iter().map(|x| restore::show(x)).collect();
-                    (CONFLICT, format!("conflict, fix the markers in: {}", names.join(", ")))
+                    let undo = restore::undo(&dir, &f);
+                    (CONFLICT, format!("conflict, fix the markers in: {}. Undo: {undo}", names.join(", ")))
                 }
                 Err(restore::Fail::Mismatch(m)) => {
                     println!("{}", m.json());
