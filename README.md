@@ -10,7 +10,7 @@ Rules:
 - Git and the ledger are the truth.
 - Nothing sensitive in the repo. No keys, tokens, emails or personal paths.
 
-Status: `snap`, `restore`, `log` and `hook` work. `brief` is not built yet. It exits with code 3.
+Status: `snap`, `restore`, `log`, `hook` and `brief` work. `brief` does not link sessions yet.
 
 ## snap
 
@@ -129,7 +129,7 @@ monk writes results to stdout. It writes each error message to stderr.
 | 0 | Success. The command printed its result. `--help` and `--version` also exit 0. `hook` always exits 0. |
 | 1 | The command failed. The reason is on stderr. A failed `snap` saved nothing and made no ref. |
 | 2 | Usage error from the argument parser, for example an unknown flag. |
-| 3 | The subcommand is not built yet (`brief`). |
+| 3 | Not used now. It was the code for a subcommand that was not built. |
 | 4 | `restore` refused and changed nothing: the tree is dirty, or `index.lock` exists. |
 | 5 | `restore` stopped on a conflict, or a restored file does not match its hash. The files are on stderr. |
 | 101 | A bug in monk (a Rust panic). Please file an issue. |
