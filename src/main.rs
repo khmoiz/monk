@@ -1,8 +1,9 @@
-//! The binary: `snap`, `restore`, `log`, and the subcommands that are not built yet.
+//! The binary: `snap`, `restore`, `log`, `hook` and `brief`.
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod brief;
 mod git;
 mod hook;
 mod log;
@@ -12,7 +13,6 @@ mod snap;
 /// Exit codes. They are stable: README.md lists them. clap uses 2 for a usage error.
 const OK: u8 = 0;
 const ERROR: u8 = 1;
-const NOT_BUILT: u8 = 3;
 const REFUSED: u8 = 4;
 const CONFLICT: u8 = 5;
 
@@ -81,7 +81,9 @@ enum Command {
     /// Snaps before a file write or a risky shell command. Always exits 0 and prints nothing on stdout.
     /// Errors go to `<git-common-dir>/monk/hook.log`. monk does not install the hook: see docs/hooks.md.
     Hook,
-    /// Write the resume brief for the next session (not built yet).
+    /// Print the newest snapshot of each task as markdown: ref, git state, next step and changed files.
+    ///
+    /// The task with the newest snapshot comes first. Prints "no snapshots" when there are none.
     Brief,
     /// Print the snapshots as JSON lines, ordered by task and <n>.
     Log {
@@ -97,11 +99,11 @@ fn main() -> ExitCode {
         c.args(["rev-parse", "--show-toplevel"]);
         git::line(c).map(std::path::PathBuf::from)
     };
-    let name = match Cli::parse().command {
+    match Cli::parse().command {
         Command::Snap { task, session, next, event, allow_no_scan, plain } => {
             let o = snap::Opts { task, session, next, event, allow_no_scan };
             let res = top().and_then(|top| snap::snap(&top, &o));
-            return match res {
+            match res {
                 Ok(s) => {
                     println!("{}", if plain { snap::plain(&s) } else { snap::json(&s) });
                     ExitCode::from(OK)
@@ -110,7 +112,7 @@ fn main() -> ExitCode {
                     eprintln!("monk snap: {e}");
                     ExitCode::from(ERROR)
                 }
-            };
+            }
         }
         Command::Restore { r#ref, into_new_worktree, index, paths, verbose } => {
             let res = top()
@@ -145,23 +147,28 @@ fn main() -> ExitCode {
                 Err(restore::Fail::Error(e)) => (ERROR, e),
             };
             eprintln!("monk restore: {}", restore::escape_controls(&msg));
-            return ExitCode::from(code);
+            ExitCode::from(code)
         }
-        Command::Log { task } => {
-            return match top().and_then(|t| log::log(&t, task.as_deref())) {
-                Ok(rows) => {
-                    rows.iter().for_each(|r| println!("{r}"));
-                    ExitCode::from(OK)
-                }
-                Err(e) => {
-                    eprintln!("monk log: {e}");
-                    ExitCode::from(ERROR)
-                }
-            };
-        }
-        Command::Hook => return hook::run(),
-        Command::Brief => "brief",
-    };
-    eprintln!("monk {name}: not built yet");
-    ExitCode::from(NOT_BUILT)
+        Command::Log { task } => match top().and_then(|t| log::log(&t, task.as_deref())) {
+            Ok(rows) => {
+                rows.iter().for_each(|r| println!("{r}"));
+                ExitCode::from(OK)
+            }
+            Err(e) => {
+                eprintln!("monk log: {e}");
+                ExitCode::from(ERROR)
+            }
+        },
+        Command::Hook => hook::run(),
+        Command::Brief => match top().and_then(|t| brief::brief(&t)) {
+            Ok(s) => {
+                println!("{s}");
+                ExitCode::from(OK)
+            }
+            Err(e) => {
+                eprintln!("monk brief: {e}");
+                ExitCode::from(ERROR)
+            }
+        },
+    }
 }
