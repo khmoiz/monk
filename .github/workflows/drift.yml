@@ -13,6 +13,6 @@ jobs:
   drift:
     permissions:
       contents: read
-    uses: khmoiz/software-factory/.github/workflows/reusable-drift.yml@d6f18dbbbde30c7e8f4faa920acbf7cd6890ee60  # v0.16.0
+    uses: khmoiz/software-factory/.github/workflows/reusable-drift.yml@35c8cfa6bf49402918dd6d4847480e63355471ce  # v0.17.0
     with:
       check_settings: true
