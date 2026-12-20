@@ -40,7 +40,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
       # gitleaks at the mise.toml version, so the secret test runs. The aqua backend checks the release checksum.
-      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92  # v5.5.0
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01  # v5.6.2
         with:
           install_args: aqua:gitleaks/gitleaks
       - name: test
